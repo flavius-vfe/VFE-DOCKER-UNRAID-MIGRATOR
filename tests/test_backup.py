@@ -282,3 +282,12 @@ class BackupTests(unittest.TestCase):
         for request in ({"8080/tcp":8080},{"999/tcp":8180},{"8080/tcp":0},{"8080/tcp":True}):
             with self.assertRaises(m.AppError):
                 m.alternate_port_bindings(info,request,inventory)
+
+    def test_replacement_requires_identity_and_preservation(self):
+        info={"_restore_replace_id":"old"}
+        items=[{"source":"/mnt/user/appdata/demo","existed":True}]
+        payload={"replace_container_id":"old","replace_confirmation":"REPLACE CONTAINER","preserve_existing_paths":["/mnt/user/appdata/demo"]}
+        m.require_restore_storage_approval(payload,info,items)
+        for bad in ({**payload,"replace_container_id":"other"},{**payload,"replace_confirmation":""},{**payload,"existing_storage_policy":"delete"}):
+            with self.assertRaises(m.AppError):
+                m.require_restore_storage_approval(bad,info,items)

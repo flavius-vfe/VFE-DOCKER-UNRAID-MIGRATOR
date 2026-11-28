@@ -4326,6 +4326,13 @@ def validate_restore_volume(client,name,source):
 
 
 def require_restore_storage_approval(payload,info,items):
+    if info.get("_restore_replace_id"):
+        if payload.get("replace_container_id")!=info["_restore_replace_id"] or payload.get("replace_confirmation")!="REPLACE CONTAINER":
+            raise AppError("Replacement requires identity-specific typed confirmation",409)
+        required=sorted(x["source"] for x in items if x["existed"])
+        if payload.get("preserve_existing_paths")!=required or payload.get("existing_storage_policy","preserve")!="preserve":
+            raise AppError("Replacement requires preservation of all existing storage",409)
+        return
     if not info.get("_restore_cross_server"):
         if payload.get("existing_storage_policy","preserve")!="preserve":
             raise AppError("Deletion is only supported for missing cross-server containers",409)
@@ -4429,14 +4436,32 @@ def restore_plan(payload, group_provider=False):
     if cross_server and existing and group_provider:
         raise AppError("Group recovery requires unused container names",409)
     client = DockerClient()
-    recreate = not existing
+    replace=payload.get("replace_container") is True
+    if replace and (alternate or group_provider or not existing):
+        raise AppError("Replacement requires an existing standalone destination container",409)
     cid = existing["Id"] if existing else ""
-    info = client.inspect_container(cid) if existing else json.loads(safe_backup_child(folder,"container.json").read_text())
+    recreate = not existing or replace
+    old=client.inspect_container(cid) if existing else None
+    info = json.loads(safe_backup_child(folder,"container.json").read_text()) if recreate else old
+    if replace:
+        host=old.get("HostConfig") or {}
+        if is_self_container(cid) or agent_inspect(old) or host.get("AutoRemove") or host.get("NetworkMode","bridge") not in {"bridge","default"} or ((old.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"):
+            raise AppError("Destination container is not eligible for transactional replacement",409)
+        if (info.get("HostConfig") or {}).get("NetworkMode","bridge") not in {"bridge","default"}:
+            raise AppError("Replacement currently requires bridge networking",409)
+        if any(m["type"]!="bind" for m in manifest["mounts"]):
+            raise AppError("Replacement currently supports bind directories only",409)
+        old_mounts={(m.get("Source"),m.get("Destination")) for m in old.get("Mounts",[]) if not backup_runtime_dependency(m)}
+        archived={(m["source"],m["target"]) for m in manifest["mounts"]}
+        if old_mounts!=archived:
+            raise AppError("Replacement requires matching persistent storage mappings",409)
+    info["_restore_replace_id"]=cid if replace else ""
+    info["_restore_replace_runtime"]={"id":cid,"running":bool((old.get("State") or {}).get("Running")),"restart":(old.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}} if replace else None
     info["_restore_recreate"] = recreate
     info["_restore_cross_server"] = cross_server
-    info["_restore_existing_id"] = cid if cross_server and existing else ""
+    info["_restore_existing_id"] = cid if cross_server and existing and not replace else ""
     if cross_server and existing:
-        host=info.get("HostConfig") or {}
+        host=old.get("HostConfig") or {}
         if host.get("AutoRemove"):
             raise AppError("Cannot restore into an automatically removed container",409)
     if recreate:
@@ -4498,6 +4523,14 @@ def restore_plan(payload, group_provider=False):
                 continue
             if source.startswith("/") and any(paths_overlap(HOST_PREFIX/source.lstrip("/"),host_to_local(x["source"])) for x in items):
                 raise AppError("Restore storage shared with "+container_summary(other)["name"],409)
+    if replace:
+        # Conservative reservation check against all other Docker containers.
+        requested={}
+        for key,bindings in ((info.get("HostConfig") or {}).get("PortBindings") or {}).items():
+            if len(bindings or [])!=1 or not str(bindings[0].get("HostPort","")).isdigit():
+                raise AppError("Replacement requires explicit single host port bindings",409)
+            requested[key]=int(bindings[0]["HostPort"])
+        alternate_port_bindings(info,requested,restore_inventory)
     if alternate:
         for mount in info.get("Mounts",[]):
             if mount.get("Source") in remap:
@@ -4606,6 +4639,17 @@ def rollback_restore_job(job):
     if job.get("new_template"):
         target=destination_template_path(job["container_name"])
         if str(target)==job["new_template"] and target.exists(): target.unlink()
+    if job.get("replacement_old"):
+        old=job["replacement_old"]
+        current=client.inspect_container(old["id"])
+        name=str(current.get("Name") or "").lstrip("/")
+        if name not in {old["name"],old["saved_name"]} or (current.get("State") or {}).get("Running"):
+            raise AppError("Preserved container changed during rollback",409)
+        if name!=old["name"]:
+            if find_container_by_name(old["name"]):
+                raise AppError("Original container name occupied during rollback",409)
+            client.rename_container(old["id"],old["name"])
+        job["runtime"]=[old]
     restore_runtime(job)
 
 
@@ -4660,6 +4704,7 @@ def restore_worker(job,payload):
             raise AppError("Cross-server recovery requires explicit approval",409)
         manifest=verify_backup_folder(folder)
         cid=info["Id"] if not recreate else ""
+        replace_id=info.get("_restore_replace_id")
         client=DockerClient()
         if recreate:
             if any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])) and payload.get("socket_confirmed") is not True:
@@ -4697,10 +4742,22 @@ def restore_worker(job,payload):
         # Re-run preflight after extraction, before any live storage mutation.
         _,_,fresh_info,fresh_items=restore_plan(payload)
         require_restore_storage_approval(payload,fresh_info,fresh_items)
-        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_items!=items or (alternate and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or (alternate and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
         backup_progress(job,"stopping","Preparing target container")
-        if not recreate:
+        if replace_id:
+            old_name="vfe-restore-old-"+job["id"]
+            if find_container_by_name(old_name):
+                raise AppError("Preserved container name collision",409)
+            job["replacement_old"]={**fresh_info["_restore_replace_runtime"],"name":target_name,"saved_name":old_name}
+            backup_save(job)
+            client.set_restart_policy(replace_id,{"Name":"no","MaximumRetryCount":0})
+            if (client.inspect_container(replace_id).get("State") or {}).get("Running"):
+                client.stop_container(replace_id)
+            if (client.inspect_container(replace_id).get("State") or {}).get("Running"):
+                raise AppError("Original container did not stop",409)
+            client.rename_container(replace_id,old_name)
+        elif not recreate:
             job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
             backup_save(job)
             client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
@@ -4744,7 +4801,7 @@ def restore_worker(job,payload):
             backup_save(job)
             cid=client.create_container(target_name,recreate_payload(info,manifest,job["id"]))
             job["created_container"]=cid
-            job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")) and not cross_server and not alternate,"restart":{"Name":"no","MaximumRetryCount":0} if cross_server or alternate else ((info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"})}]
+            job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")) and not cross_server and not alternate and not replace_id,"restart":{"Name":"no","MaximumRetryCount":0} if cross_server or alternate or replace_id else ((info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"})}]
             if cross_server:
                 job["recovery_note"]="Recovered container is stopped with restart disabled. Confirm original source is fenced before manually starting. Unraid autostart must remain disabled."
             backup_save(job)
@@ -4756,7 +4813,7 @@ def restore_worker(job,payload):
             job["recovery_note"]="Existing destination container configuration retained; restored data installed. Container remains stopped with restart disabled. Fence original source and disable Unraid autostart before startup."
         else:
             restore_runtime(job)
-        if recreate and not alternate:
+        if recreate and not alternate and not replace_id:
             template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
             target=destination_template_path(manifest["container_name"])
             if template.exists() and not target.exists():
@@ -4765,6 +4822,8 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
+        if replace_id:
+            job["recovery_note"]="Replacement created stopped. Original container preserved as "+job["replacement_old"]["saved_name"]+" with restart disabled; do not start it against restored storage. Original appdata retained separately. Existing XML retained. Fence original source and disable Unraid autostart before startup."
         if alternate:
             job["recovery_note"]="Alternate container created stopped with selected port mappings (if any). Original container and data unchanged. Verify host port availability and dependencies before startup. No Unraid XML generated."
         job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
@@ -5318,7 +5377,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

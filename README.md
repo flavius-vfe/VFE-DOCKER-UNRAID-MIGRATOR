@@ -140,3 +140,7 @@ Restore as new creates a stopped standalone bridge-network container with a user
 ### Alternate restore configuration
 
 Restore as new now opens a configuration dialog for editable bind destinations and optional host port mappings. Only unused nonoverlapping storage and archived container ports are allowed. Port reservations of existing Docker containers are checked, including stopped containers; non-Docker services are not checked. Bindings use all IPv4 interfaces and default to no published ports. Preflight repeats before mutation. The recovered container remains stopped. Custom networks, XML generation and destructive container replacement remain unsupported.
+
+### Transactional container replacement preview
+
+Replace container restores archived image/configuration into the original name while stopping and renaming the existing standalone bridge container. Matching bind mappings are required; previous appdata and original container are retained. Typed REPLACE CONTAINER confirmation binds approval to the original ID. Replacement remains stopped with restart disabled; original must not be started against restored paths. Existing XML retained. Failures attempt to restore original name, data and runtime. Permanent deletion of the preserved container is deliberately deferred until live validation. No named volumes or dependency groups. Test only on disposable containers.
