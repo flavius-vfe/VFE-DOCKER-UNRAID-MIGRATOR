@@ -1123,7 +1123,7 @@ async function restoreBackupVersion(id,alternate=false,replace=false,permanent=f
       if(!plan.alternate)delete options.alternate_storage;
       Object.assign(payload,options);
       plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
-      if(!confirm("Create stopped container "+plan.container+"? New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
+      if(!confirm("Create stopped container "+plan.container+"? Network: "+(plan.network_name||"archived")+" · IPv4: "+(plan.static_ipv4||"automatic")+" . New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
     }
     if(!confirmRestoreDestination(plan,v,permanent?"Delete and replace":replace?"Replace container":alternate?"Restore as new":"Restore"))return;
     payload.destination_server_id=plan.destination.server_id;
@@ -1271,14 +1271,19 @@ async function openRestoreOptions(id){
     const d=document.createElement("dialog");d.className="restore-storage-dialog";
     const heading=document.createElement("h3");heading.textContent="Restore "+v.container_name+" · "+v.server_name+" → "+o.destination.server_name;d.append(heading);
     const note=document.createElement("p");note.textContent=(o.existing?"Destination container exists.":"Container name available.")+" Archived network: "+o.source_network;d.append(note);
-    const label=document.createElement("label");label.textContent="Destination network for new containers (automatic IP, no old static IP or aliases)";
+    const label=document.createElement("label");label.textContent="Destination network for new containers (old IP and aliases are not copied)";
     const select=document.createElement("select");select.style.width="100%";
     const opt=(value,text)=>{const e=document.createElement("option");e.value=value;e.textContent=text;select.append(e);};
     opt("","Keep archived configuration (standard networks only)");
     for(const n of o.networks||[])opt(n.id,n.name+" ("+n.driver+")");
     if(o.network_selectable){label.append(select);d.append(label);const bridge=(o.networks||[]).find(n=>n.name==="bridge");if(bridge)select.value=bridge.id;}
+    const ipLabel=document.createElement("label");ipLabel.textContent="Optional static IPv4 (leave blank for automatic)";
+    const ip=document.createElement("input");ip.placeholder="e.g. 192.168.0.210";ipLabel.append(ip);
+    const subnet=document.createElement("p");
+    const updateNetwork=()=>{const n=(o.networks||[]).find(x=>x.id===select.value);ipLabel.hidden=!n?.static_ipv4;ip.disabled=!n?.static_ipv4;ip.value="";subnet.textContent=n?.ipv4_subnets?.length?"Destination IPv4 subnets: "+n.ipv4_subnets.join(", "):"";};
+    if(o.network_selectable){d.append(ipLabel,subnet);select.onchange=updateNetwork;updateNetwork();}
     const finish=()=>{d.close();d.remove();};
-    const add=(title,desc,action,danger=false)=>{const b=document.createElement("button");b.textContent=title;b.className=danger?"danger":"secondary";b.onclick=()=>{const n=o.network_selectable&&(o.networks||[]).find(x=>x.id===select.value);finish();action(n?{restore_network:n.name,restore_network_id:n.id}:{});};const p=document.createElement("p");p.textContent=desc;d.append(b,p);};
+    const add=(title,desc,action,danger=false)=>{const b=document.createElement("button");b.textContent=title;b.className=danger?"danger":"secondary";b.onclick=()=>{const n=o.network_selectable&&(o.networks||[]).find(x=>x.id===select.value);const mapping=n?{restore_network:n.name,restore_network_id:n.id}:{};const value=ip.disabled?"":ip.value.trim();if(value&&["Create and restore","Restore as new"].includes(title)){if(!confirm("Assign "+value+" on "+n.name+"? Confirm this IP is unused by all LAN devices and reserved outside DHCP. Docker checks cannot detect every LAN device."))return;mapping.restore_ipv4=value;mapping.restore_ipv4_confirmed=true;}finish();action(mapping);};const p=document.createElement("p");p.textContent=desc;d.append(b,p);};
     if(!o.dependent){
       add(o.existing?"Restore existing":"Create and restore",o.existing?"Keep existing configuration.":"Create on selected network.",n=>restoreBackupVersion(id,false,false,false,o.existing?{}:n));
       add("Restore as new","Separate name and data.",n=>restoreBackupVersion(id,true,false,false,n));

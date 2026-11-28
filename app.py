@@ -4234,8 +4234,54 @@ def start_backup(payload):
 
 
 # Local in-place restore: existing container and matching bind mounts only.
+def restore_ipv4_pools(network):
+    pools=[]
+    for config in (network.get("IPAM") or {}).get("Config") or []:
+        try:
+            subnet=ipaddress.ip_network(config.get("Subnet") or "",strict=True)
+        except ValueError:
+            continue
+        if subnet.version==4:
+            pools.append((subnet,config))
+    return pools
+
+
+def validate_restore_static_ipv4(client,network,requested):
+    if not isinstance(requested,str):
+        raise AppError("Static IPv4 must be a string",400)
+    try:
+        address=ipaddress.IPv4Address(requested)
+    except ValueError:
+        raise AppError("Invalid static IPv4 address",400)
+    if network.get("Name") in {"bridge","none","host"} or network.get("Driver") not in {"bridge","macvlan","ipvlan"}:
+        raise AppError("Static IPv4 requires a supported user-defined network",409)
+    pools=[(subnet,config) for subnet,config in restore_ipv4_pools(network) if address in subnet]
+    if len(pools)!=1:
+        raise AppError("Static IPv4 must belong to exactly one destination subnet",409)
+    subnet,config=pools[0]
+    reserved={str(subnet.network_address),str(subnet.broadcast_address),str(config.get("Gateway") or "")}
+    reserved.update(str(v) for v in (config.get("AuxiliaryAddresses") or {}).values())
+    if str(address) in reserved:
+        raise AppError("Static IPv4 is reserved by the network",409)
+    if address.is_unspecified or address.is_multicast or address.is_loopback or address.is_link_local:
+        raise AppError("Static IPv4 is not a usable container address",409)
+    # A Docker inventory check includes stopped containers with configured static IPs.
+    for endpoint in (network.get("Containers") or {}).values():
+        if str(endpoint.get("IPv4Address") or "").split("/")[0]==str(address):
+            raise AppError("Static IPv4 already allocated on destination network",409)
+    for item in client.containers():
+        inspected=client.inspect_container(item["Id"])
+        for name,endpoint in ((inspected.get("NetworkSettings") or {}).get("Networks") or {}).items():
+            if endpoint.get("NetworkID")!=network["Id"] and name!=network["Name"]:
+                continue
+            configured=(endpoint.get("IPAMConfig") or {}).get("IPv4Address")
+            if str(configured or "").split("/")[0]==str(address) or str(endpoint.get("IPAddress") or "").split("/")[0]==str(address):
+                raise AppError("Static IPv4 already configured on destination container",409)
+    return str(address)
+
+
 def restore_network_options(client):
-    return [{"name":n["Name"],"driver":n["Driver"],"id":n["Id"]} for n in client.json_request("GET","/networks") if n.get("Scope")=="local" and not n.get("Ingress") and n.get("Driver") in {"bridge","macvlan","ipvlan","null"} and n.get("Name") and n.get("Id")]
+    return [{"name":n["Name"],"driver":n["Driver"],"id":n["Id"],"ipv4_subnets":[str(subnet) for subnet,_ in restore_ipv4_pools(n)],"static_ipv4":n["Name"] not in {"bridge","host","none"} and bool(restore_ipv4_pools(n)) and n["Driver"] in {"bridge","macvlan","ipvlan"}} for n in client.json_request("GET","/networks") if n.get("Scope")=="local" and not n.get("Ingress") and n.get("Driver") in {"bridge","macvlan","ipvlan","null"} and n.get("Name") and n.get("Id")]
 
 
 def apply_restore_network(info,payload,client):
@@ -4246,6 +4292,8 @@ def apply_restore_network(info,payload,client):
         raise AppError("Dependency or multi-network recovery requires group support",409)
     selected=payload.get("restore_network")
     if selected is None:
+        if payload.get("restore_ipv4"):
+            raise AppError("Static IPv4 requires a selected destination network",400)
         return
     if not isinstance(selected,str) or not selected or not isinstance(payload.get("restore_network_id"),str):
         raise AppError("Select a destination network",400)
@@ -4254,6 +4302,13 @@ def apply_restore_network(info,payload,client):
         raise AppError("Destination network unavailable or changed; refresh selection",409)
     if original=="host":
         raise AppError("Host-network conversion requires manual review",409)
+    requested=payload.get("restore_ipv4","")
+    if not isinstance(requested,str):
+        raise AppError("Invalid static IPv4 value",400)
+    if requested:
+        if payload.get("restore_ipv4_confirmed") is not True:
+            raise AppError("Confirm static IPv4 is unused on the LAN and excluded from DHCP",409)
+        info["_restore_ipv4"]=validate_restore_static_ipv4(client,found,requested)
     host["NetworkMode"]=selected
     host["PortBindings"]={}  # explicitly select new publications below
     host["PublishAllPorts"]=False
@@ -4337,7 +4392,8 @@ def recreate_payload(info,manifest,job_id):
         host["Binds"].append(source+":"+target+":"+mode)
     result["HostConfig"]=host
     if info.get("_restore_network_id") and host["NetworkMode"] not in {"bridge","none","default"}:
-        result["NetworkingConfig"]={"EndpointsConfig":{host["NetworkMode"]:{}}}
+        endpoint={"IPAMConfig":{"IPv4Address":info["_restore_ipv4"]}} if info.get("_restore_ipv4") else {}
+        result["NetworkingConfig"]={"EndpointsConfig":{host["NetworkMode"]:endpoint}}
     return result
 
 
@@ -4499,6 +4555,8 @@ def restore_plan(payload, group_provider=False):
         host=old.get("HostConfig") or {}
         if host.get("AutoRemove"):
             raise AppError("Cannot restore into an automatically removed container",409)
+    if payload.get("restore_ipv4") and payload.get("restore_network") is None:
+        raise AppError("Static IPv4 requires explicit destination network selection",400)
     if payload.get("restore_network") is not None:
         if not recreate or replace or group_provider:
             raise AppError("Network selection is only supported for missing or alternate standalone containers",409)
@@ -4779,7 +4837,7 @@ def recovered_unraid_xml(xml_text,info,manifest,name):
     image=manifest.get("image")
     if not isinstance(image,str) or not image:
         raise AppError("Missing original repository reference",409)
-    for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":"","WebUI":"","TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
+    for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":info.get("_restore_ipv4",""),"WebUI":"","TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
         node=root.find(tag)
         if node is None:
             node=ET.SubElement(root,tag)
@@ -4899,7 +4957,7 @@ def restore_worker(job,payload):
         # Re-run preflight after extraction, before any live storage mutation.
         _,_,fresh_info,fresh_items=restore_plan(payload)
         require_restore_storage_approval(payload,fresh_info,fresh_items)
-        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
         backup_progress(job,"stopping","Preparing target container")
         if replace_id:
@@ -4953,6 +5011,11 @@ def restore_worker(job,payload):
                     local.rename(local.parent/entry["original"])
                 (local.parent/entry["stage"]/local.name).rename(local)
         if recreate:
+            if info.get("_restore_ipv4"):
+                network=client.inspect_network(info["HostConfig"]["NetworkMode"])
+                if not network or network.get("Id")!=info["_restore_network_id"]:
+                    raise AppError("Destination network changed before creation",409)
+                validate_restore_static_ipv4(client,network,info["_restore_ipv4"])
             job["phase"]="recreating"
             job["create_pending"]=True
             backup_save(job)
@@ -5569,7 +5632,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"network_selected":bool(info.get("_restore_network_id")),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"network_selected":bool(info.get("_restore_network_id")),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

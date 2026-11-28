@@ -340,3 +340,25 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(info["NetworkSettings"]["Networks"],{})
         with self.assertRaises(m.AppError):
             m.apply_restore_network(info,{"restore_network":"br0","restore_network_id":"wrong"},client)
+
+    def test_restore_static_ipv4_validates_subnet_and_reservations(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.containers.return_value=[]
+        network={"Name":"br0","Id":"net","Driver":"macvlan","IPAM":{"Config":[{"Subnet":"192.168.0.0/24","Gateway":"192.168.0.1","AuxiliaryAddresses":{"reserved":"192.168.0.5"}}]},"Containers":{}}
+        self.assertEqual(m.validate_restore_static_ipv4(client,network,"192.168.0.210"),"192.168.0.210")
+        for ip in ("192.168.0.0","192.168.0.255","192.168.0.1","192.168.0.5","192.168.1.210","bad"):
+            with self.assertRaises(m.AppError):
+                m.validate_restore_static_ipv4(client,network,ip)
+        network["Containers"]={"other":{"IPv4Address":"192.168.0.210/24"}}
+        with self.assertRaises(m.AppError):
+            m.validate_restore_static_ipv4(client,network,"192.168.0.210")
+        network["Containers"]={}
+        client.containers.return_value=[{"Id":"stopped"}]
+        client.inspect_container.return_value={"NetworkSettings":{"Networks":{"br0":{"NetworkID":"net","IPAMConfig":{"IPv4Address":"192.168.0.210"}}}}}
+        with self.assertRaises(m.AppError):
+            m.validate_restore_static_ipv4(client,network,"192.168.0.210")
+    def test_restore_static_ipv4_payload(self):
+        info={"HostConfig":{"NetworkMode":"br0"},"_restore_network_id":"net","_restore_ipv4":"192.168.0.210"}
+        result=m.recreate_payload(info,{"image_id":"sha256:"+"a"*64},"job")
+        self.assertEqual(result["NetworkingConfig"]["EndpointsConfig"]["br0"]["IPAMConfig"]["IPv4Address"],"192.168.0.210")
