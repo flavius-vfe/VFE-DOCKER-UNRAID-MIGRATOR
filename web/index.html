@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>VFE Docker Unraid Migrator 0.0.2</title>
+  <title>VFE Docker Backup &amp; Migration Manager</title>
   <link rel="icon" type="image/svg+xml" href="/icons/icon-source.svg">
   <link rel="alternate icon" type="image/png" href="/icons/icon-64.png">
   <link rel="apple-touch-icon" href="/icons/icon-64.png">
@@ -14,7 +14,7 @@
     <form id="loginForm" class="login-card">
       <div class="brand-mark vfe-logo"><img src="/icons/icon-source.svg" alt="VFE"></div>
       <p class="eyebrow">UNRAID LAN MIGRATION</p>
-      <h1>VFE Docker Unraid Migrator</h1>
+      <h1>VFE Docker Backup &amp; Migration Manager</h1>
       <p class="muted">Sign in to manage paired servers and migrations.</p>
       <label>Username<input id="loginUsername" autocomplete="username" value="admin" required></label>
       <label>Password<input id="loginPassword" type="password" autocomplete="current-password" required></label>
@@ -25,10 +25,12 @@
 
   <div id="appView" class="app hidden">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark small vfe-logo"><img src="/icons/icon-source.svg" alt="VFE"></span><div><strong>VFE Docker Unraid Migrator</strong><small>Bidirectional LAN transfer</small></div></div>
+      <div class="brand"><span class="brand-mark small vfe-logo"><img src="/icons/icon-source.svg" alt="VFE"></span><div><strong>VFE Docker Backup &amp; Migration Manager</strong><small>Bidirectional LAN transfer</small></div></div>
       <nav>
         <button class="nav-link active" data-view="dashboard">Overview</button>
         <button class="nav-link" data-view="migrate">New migration</button>
+        <button class="nav-link" data-view="backup">Backup</button>
+        <button class="nav-link" data-view="backup-history">Backup history</button>
         <button class="nav-link" data-view="jobs">Migration history</button>
         <button class="nav-link" data-view="servers">Servers & pairing</button>
         <button class="nav-link" data-view="settings">Settings</button>
@@ -196,6 +198,8 @@
         </section>
       </section>
 
+      <section id="view-backup" class="view"><div class="panel"><h3>Create Docker backup</h3><p class="muted">Local backup foundation. Selected containers are stopped during archive creation and restarted afterward if previously running.</p><label>Backup destination<input id="backupPath" value="/mnt/user/backups/docker"></label><label class="check-row"><input type="checkbox" id="backupImages"> Include exact Docker images</label><div id="backupContainers" class="mapping-list"></div><button id="backupStart" class="primary">Create verified backup</button></div></section>
+      <section id="view-backup-history" class="view"><div class="panel-head"><h3>Backup history</h3><button id="backupRefresh" class="secondary">Refresh</button></div><div id="backupHistory"></div></section>
       <section id="view-jobs" class="view">
         <div class="panel-head page-head"><div><h3>Migration history</h3><p>Jobs initiated by this agent and local source jobs. Deletion applies to the current source agent.</p></div><div class="history-actions"><button id="clearHistoryLogs" class="danger" type="button">Delete failed log</button><button id="deleteFinishedHistory" class="danger" type="button">Delete completed / rolled back</button><button id="refreshJobs" class="secondary">Refresh</button></div></div>
         <div id="jobsList" class="jobs-grid"></div>

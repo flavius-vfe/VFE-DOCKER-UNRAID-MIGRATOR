@@ -27,14 +27,14 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
-          p = Path('templates/my-vfe-docker-unraid-migrator-beta.xml')
+          p = Path('templates/my-vfe-docker-unraid-migrator-v003-beta.xml')
           root = ET.parse(p).getroot()
           cfg = {x.get('Target'): x for x in root.findall('Config')}
           assert p.name == 'my-' + root.findtext('Name') + '.xml'
-          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2-beta.1'
-          assert cfg['WEB_PORT'].text == '8220'
-          assert cfg['RSYNC_PORT'].text == '8221'
-          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-migrator-beta'
+          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3-beta.1'
+          assert cfg['WEB_PORT'].text == '8230'
+          assert cfg['RSYNC_PORT'].text == '8231'
+          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-migrator-v003-beta'
           assert not cfg['APP_PASSWORD'].text
           PY
       - name: Build test image
@@ -43,9 +43,9 @@ jobs:
       - name: Unit and local rsync integration tests
         run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
       - name: Build beta image with version metadata
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.3'
         run: |
-          docker build --build-arg APP_VERSION=0.0.2-beta.1 -t vfe-migrator:ci .
+          docker build --build-arg APP_VERSION=0.0.3-beta.1 -t vfe-migrator:ci .
           docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
       - name: Scan image for vulnerabilities
         uses: aquasecurity/trivy-action@v0.36.0
@@ -67,15 +67,15 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: '1'
       - name: Authenticate to GHCR for beta
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.3'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish tested beta image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.3'
         run: |
-          image=ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2-beta.1
+          image=ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3-beta.1
           docker tag vfe-migrator:ci "$image"
           docker push "$image"

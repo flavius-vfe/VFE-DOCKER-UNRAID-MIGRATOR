@@ -68,3 +68,7 @@ Delete failed log removes failed job records and logs. Delete completed / rolled
 ## Stable 0.0.2 installation
 
 The stable image tag is `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2`. The official release is published only after its release image passes tests and the vulnerability and secret scans. Upgrade both agents together (protocol 8) when no migration or recovery is active. Back up agent appdata first, keep the existing `/data` mapping and port settings when upgrading an installed instance, and test disposable workloads before important migrations. The beta tag remains separate. Use the release-tagged [stable Unraid template](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml) after release publication.
+
+## 0.0.3-beta.1 backup foundation
+
+Experimental local backups, gzip archives, SHA-256 verification, optional exact image capture, private manifests, and backup history. Requires the shared host /var/lock bind from the new beta template. Stop production migrator and other backup schedules before testing. Remote storage, restore, retention, scheduling, Compose/VPN dependency groups, and legacy archive compatibility are not enabled yet. Failed partial archives are retained for diagnosis. Do not rely on this beta as your only backup.

@@ -3128,6 +3128,8 @@ def active_destination_transaction() -> bool:
 
 
 def active_source_job() -> bool:
+    if backup_active():
+        return True
     if any(job.get("status") in {"queued", "running", "recovery_required"} for job in list_jobs()):
         return True
     for path in JOBS_DIR.glob("*.json"):
@@ -3342,6 +3344,226 @@ def wait_for_destination_health(plan: dict[str, Any], container_id: str) -> dict
     raise AppError("Destination did not become healthy within the configured timeout", 504)
 
 
+# ---------- backup foundation (0.0.3 beta) ----------
+# Archives contain private Docker configuration. Never expose them as static files.
+def backup_root():
+    return DATA_DIR / "backup-jobs"
+
+
+def backup_active():
+    for p in backup_root().glob("*.json"):
+        if json.loads(p.read_text()).get("status") in {"queued", "running", "recovery_required"}:
+            return True
+    return False
+
+
+def backup_records():
+    result = []
+    for p in backup_root().glob("*.json"):
+        result.append(json.loads(p.read_text()))
+    return sorted(result, key=lambda x: x["created_at"], reverse=True)
+
+
+def backup_save(job):
+    backup_root().mkdir(parents=True, exist_ok=True)
+    os.chmod(backup_root(), 0o700)
+    atomic_write_json(backup_root() / (job["id"] + ".json"), job)
+
+
+def backup_plan(payload):
+    client = DockerClient()
+    ids = payload.get("container_ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 100 or len(set(ids)) != len(ids):
+        raise AppError("Select one or more distinct containers", 400)
+    destination = str(payload.get("path") or "")
+    root = host_to_local(destination)
+    if not destination.startswith("/mnt/") or root.is_symlink():
+        raise AppError("Backup destination must be a dedicated Unraid storage directory", 409)
+    if root.exists() and not root.is_dir():
+        raise AppError("Backup destination must be a directory", 409)
+    if root.is_relative_to(DATA_DIR.resolve()):
+        raise AppError("Backup destination cannot be inside agent state", 409)
+    plans = []
+    selected = set(ids)
+    for cid in ids:
+        if not isinstance(cid, str) or not CONTAINER_ID_RE.fullmatch(cid):
+            raise AppError("Invalid container ID", 400)
+        info = client.inspect_container(cid)
+        if is_self_container(cid) or agent_inspect(info):
+            raise AppError("Cannot back up a migration agent as a workload", 409)
+        mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        if mode.startswith("container:") or labels.get("com.docker.compose.project"):
+            raise AppError("VPN namespace and Compose dependency groups are not supported by this backup beta", 409)
+        name = str(info.get("Name") or cid).lstrip("/")
+        items = []
+        for mount in info.get("Mounts") or []:
+            source = str(mount.get("Source") or "")
+            if source == "/var/run/docker.sock" or mount.get("Type") == "tmpfs":
+                continue
+            if mount.get("Type") not in {"bind", "volume"}:
+                raise AppError(f"Unsupported mount on {name}: {source}", 409)
+            local = host_to_local(source)
+            assert_no_nested_mounts(local)
+            if not (local.is_dir() or local.is_file()):
+                raise AppError(f"Missing or unsupported backup source: {source}", 409)
+            if paths_overlap(root, local):
+                raise AppError(f"Backup destination overlaps source {source}", 409)
+            if mount.get("Type") == "volume":
+                volume = client.inspect_volume(mount.get("Name"))
+                if not volume or volume.get("Driver") != "local" or volume.get("Options"):
+                    raise AppError("Nonstandard Docker volume is not supported", 409)
+            items.append({"source": source, "target": mount.get("Destination"), "type": mount.get("Type"), "volume": mount.get("Name"), "mode": mount.get("Mode")})
+        plans.append({"id": cid, "name": name, "mounts": items, "inspect": info, "running": bool((info.get("State") or {}).get("Running")), "restart": (info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}})
+    for other in client.containers():
+        cid = other.get("Id")
+        if cid in selected:
+            continue
+        info = client.inspect_container(cid)
+        mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        if mode.startswith("container:") and any(mode.split(":", 1)[1] in {p["id"], p["name"], p["id"][:12]} for p in plans):
+            raise AppError("A dependent container shares the selected network namespace", 409)
+        if not (info.get("State") or {}).get("Running"):
+            continue
+        for mount in info.get("Mounts") or []:
+            source = str(mount.get("Source") or "")
+            target = mount.get("Destination")
+            if agent_inspect(info) and (source,target) in {("/mnt","/host/mnt"),("/var/lib/docker/volumes","/host/var/lib/docker/volumes")}:
+                continue
+            if source.startswith("/") and any(paths_overlap(HOST_PREFIX / source.lstrip("/"), host_to_local(m["source"])) for p in plans for m in p["mounts"]):
+                raise AppError(f"Running container {container_summary(other)['name']} shares backup storage {source}", 409)
+    return root, plans
+
+
+def backup_digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def backup_recover_runtime(job):
+    client = DockerClient()
+    errors = []
+    for entry in job.get("runtime", []):
+        try:
+            cid = entry["id"]
+            client.set_restart_policy(cid, entry["restart"])
+            if entry["running"]:
+                client.start_container(cid)
+                if not (client.inspect_container(cid).get("State") or {}).get("Running"):
+                    raise AppError("Container did not restart", 500)
+        except Exception as exc:
+            errors.append(f"{entry['id']}: {exc}")
+    return errors
+
+
+def backup_worker(job, payload):
+    import fcntl
+    lock = None
+    stage = None
+    try:
+        lock = open("/host/var/lock/backup-unraid.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root, plans = backup_plan(payload)
+        root.mkdir(parents=True, exist_ok=True)
+        stage = root / (".vfe-backup-" + job["id"] + ".partial")
+        stage.mkdir(mode=0o700)
+        job.update(status="running", phase="stopping", runtime=[])
+        backup_save(job)
+        client = DockerClient()
+        for p in plans:
+            job["runtime"].append({k:p[k] for k in ("id","running","restart")})
+            backup_save(job)
+            client.set_restart_policy(p["id"], {"Name":"no","MaximumRetryCount":0})
+            if p["running"]:
+                client.stop_container(p["id"])
+            if (client.inspect_container(p["id"]).get("State") or {}).get("Running"):
+                raise AppError("Backup source did not stop", 409)
+        job["phase"] = "archiving"
+        backup_save(job)
+        manifest = {"schema":1,"format":"vfe-docker-backup","created_at":utc_now(),"containers":[],"archives":[]}
+        seen = {}
+        for i,p in enumerate(plans):
+            meta = stage / f"container-{i}.json"
+            atomic_write_json(meta, p["inspect"])
+            os.chmod(meta,0o600)
+            name, xml = find_saved_template(p["name"])
+            if xml:
+                (stage / f"container-{i}.xml").write_text(xml, encoding="utf-8")
+            entry = {"name":p["name"],"metadata":meta.name,"running":p["running"],"mounts":[]}
+            for m in p["mounts"]:
+                source = m["source"]
+                if source not in seen:
+                    local = host_to_local(source)
+                    assert_no_nested_mounts(local)
+                    archive = stage / f"storage-{len(seen)}.tar.gz"
+                    subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-czf",str(archive),"-C",str(local.parent),"--",local.name],check=True,timeout=TRANSFER_TIMEOUT)
+                    seen[source] = archive.name
+                entry["mounts"].append({**m,"archive":seen[source]})
+            if payload.get("exact_images"):
+                image = str(p["inspect"].get("Image") or "")
+                if not IMAGE_ID_RE.fullmatch(image):
+                    raise AppError("Invalid source image identity",409)
+                archive = stage / f"image-{i}.tar"
+                subprocess.run(["docker","image","save","-o",str(archive),image],check=True,timeout=TRANSFER_TIMEOUT)
+                entry["image_archive"] = archive.name
+            manifest["containers"].append(entry)
+        job["phase"] = "verifying"
+        backup_save(job)
+        for file in sorted(stage.iterdir()):
+            manifest["archives"].append({"name":file.name,"sha256":backup_digest(file),"bytes":file.stat().st_size})
+        atomic_write_json(stage / "manifest.json", manifest)
+        for item in manifest["archives"]:
+            if backup_digest(stage / item["name"]) != item["sha256"]:
+                raise AppError("Backup checksum mismatch",500)
+        errors = backup_recover_runtime(job)
+        if errors:
+            raise AppError("Source runtime recovery failed: " + "; ".join(errors),500)
+        job["runtime"] = []
+        backup_save(job)
+        final = root / ("vfe-backup-" + job["id"])
+        stage.rename(final)
+        job.update(status="completed",phase="completed",archive_path=destination_host_path(final),bytes=sum(x["bytes"] for x in manifest["archives"]))
+    except Exception as exc:
+        errors = backup_recover_runtime(job)
+        job.update(status="recovery_required" if errors else "failed",phase="failed",error=str(exc),recovery_errors=errors)
+        if not errors:
+            job["runtime"] = []
+    finally:
+        backup_save(job)
+        if lock:
+            lock.close()
+
+
+def destination_host_path(path):
+    return "/" + str(path.relative_to(HOST_PREFIX))
+
+
+def start_backup(payload):
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction() or backup_active():
+            raise AppError("Another operation is active or requires recovery",409)
+        if payload.get("destination_server_id") != load_state()["server_id"]:
+            raise AppError("Remote backup storage is not enabled in this foundation build",409)
+        backup_plan(payload)
+        job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"]}
+        backup_save(job)
+        threading.Thread(target=backup_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
+        return job
+
+
+def recover_backups():
+    for job in backup_records():
+        if job.get("status") in {"queued","running","recovery_required"}:
+            errors = backup_recover_runtime(job)
+            job.update(status="recovery_required" if errors else "failed",phase="interrupted",recovery_errors=errors)
+            if not errors:
+                job["runtime"] = []
+            backup_save(job)
+
+
 # ---------- HTTP handler ----------
 
 
@@ -3468,6 +3690,8 @@ class Handler(BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(parsed.query)
                 server_id = (query.get("server_id") or [load_state()["server_id"]])[0]
                 self._json(200, get_server_images(server_id))
+            elif path == "/api/backups":
+                self._json(200, {"jobs": backup_records()})
             elif path == "/api/jobs":
                 self._json(200, {"jobs": list_jobs()})
             elif path.startswith("/api/jobs/"):
@@ -3584,6 +3808,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, delete_history_jobs(payload.get("category"), payload.get("job_ids")))
             elif path == "/api/jobs/clear-logs":
                 raise AppError("Use the new status-specific history deletion controls", 409)
+            elif path == "/api/backups/start":
+                self._json(202, start_backup(payload))
             elif path == "/api/image/check":
                 self._json(200, check_images_on_servers(payload))
             elif path == "/api/preflight":
@@ -4078,6 +4304,7 @@ def initialize() -> None:
     session_secret()
     stop_rsync_daemon()
     recover_interrupted_jobs()
+    recover_backups()
 
 
 def main() -> None:

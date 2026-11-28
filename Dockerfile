@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER
       net.unraid.docker.icon="https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png"
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache rsync docker-cli ca-certificates coreutils acl attr tzdata 'krb5-libs>=1.22.3-r0' \
+    && apk add --no-cache rsync docker-cli tar gzip ca-certificates coreutils acl attr tzdata 'krb5-libs>=1.22.3-r0' \
     && mkdir -p /app/web /data /host/mnt /host/var/lib/docker/volumes /host/boot/config/plugins/dockerMan/templates-user
 
 WORKDIR /app

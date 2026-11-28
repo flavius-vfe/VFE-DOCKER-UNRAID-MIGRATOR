@@ -228,6 +228,8 @@ function showView(name) {
   qsa(".nav-link").forEach((item) => item.classList.toggle("active", item.dataset.view === name));
   $("pageTitle").textContent = titles[name] || name;
   document.querySelector(".sidebar").classList.remove("open");
+  if (name === "backup") loadBackupContainers();
+  if (name === "backup-history") loadBackupHistory();
   if (name === "jobs") loadJobs();
   if (name === "servers") loadServers();
   if (name === "settings") loadSettings();
@@ -966,3 +968,26 @@ initialize();
 $("checkRegistryImages").onclick = () => checkRegistryImages(false);
 $("customImageReference").addEventListener("change", () => checkRegistryImages(false));
 $("existingImageReference").addEventListener("change", () => checkRegistryImages(false));
+
+async function loadBackupContainers(){
+  try{
+    const result=await api("/api/containers");
+    $("backupContainers").innerHTML=(result.containers||[]).map(c=>'<label class="check-row"><input type="checkbox" class="backup-select" value="'+escapeHtml(c.id)+'"><span><strong>'+escapeHtml(c.name)+'</strong><small>'+escapeHtml(c.image)+' · '+escapeHtml(c.state)+'</small></span></label>').join("");
+  }catch(e){flash(e.message,"bad");}
+}
+async function loadBackupHistory(){
+  try{
+    const result=await api("/api/backups");
+    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml(j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml(j.archive_path||j.error||"")+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
+  }catch(e){flash(e.message,"bad");}
+}
+$("backupRefresh").onclick=loadBackupHistory;
+$("backupStart").onclick=async()=>{
+  const ids=qsa(".backup-select:checked").map(x=>x.value);
+  if(!ids.length){flash("Select containers first","bad");return;}
+  if(!confirm("Stop selected containers temporarily and create a private backup archive?"))return;
+  try{
+    await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:localServer()?.server_id})});
+    showView("backup-history");
+  }catch(e){flash(e.message,"bad");}
+};
