@@ -4750,6 +4750,77 @@ def plan_group_restore(payload):
     return [members[cid] for cid in order]
 
 
+def group_restore_rollback(job,client):
+    """Undo only objects proven to belong to this transaction; retain recovered files."""
+    intents=job.get("group_create_intents",[])
+    owned={}
+    for name in intents:
+        found=find_container_by_name(name)
+        if not found:
+            continue
+        cid=found["Id"]
+        info=client.inspect_container(cid)
+        if ((info.get("Config") or {}).get("Labels") or {}).get("vfe.restore.job")!=job["id"]:
+            raise AppError("Group rollback ownership conflict: "+name,409)
+        if (info.get("State") or {}).get("Running"):
+            raise AppError("Group member was started externally: "+name,409)
+        owned[name]=cid
+    # Refuse to remove a provider that has acquired an unrelated consumer.
+    for c in client.containers():
+        if c["Id"] in owned.values():
+            continue
+        info=client.inspect_container(c["Id"])
+        mode=str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        if mode.startswith("container:"):
+            ref=mode.split(":",1)[1].lstrip("/")
+            if any(ref and (ref==name or cid.startswith(ref)) for name,cid in owned.items()):
+                raise AppError("External network consumer prevents rollback",409)
+    for name in reversed(intents):
+        if name not in owned:
+            continue
+        cid=owned[name]
+        info=client.inspect_container(cid)
+        if (info.get("State") or {}).get("Running") or ((info.get("Config") or {}).get("Labels") or {}).get("vfe.restore.job")!=job["id"]:
+            raise AppError("Group member changed during rollback",409)
+        client.remove_container(cid)
+        if find_container_by_name(name):
+            raise AppError("Group member removal not confirmed: "+name,409)
+        job.setdefault("group_removed",[]).append(cid)
+        backup_save(job)
+    for index,entry in reversed(list(enumerate(job.get("group_storage",[])))):
+        if not entry.get("installing"):
+            continue
+        local=host_to_local(entry["source"])
+        stage=local.parent/(".vfe-restore-group-"+job["id"]+"-"+str(index))
+        if str(stage)!=entry["stage"] or stage.is_symlink() or not stage.is_dir():
+            raise AppError("Group rollback staging directory changed",409)
+        target=stage/local.name
+        if target.is_symlink():
+            raise AppError("Unsafe group rollback staging path",409)
+        if target.exists():
+            if local.exists():
+                raise AppError("Both live and staged storage exist; inspect manually",409)
+            continue
+        if not local.is_dir() or local.is_symlink() or os.path.ismount(local):
+            raise AppError("Group installed storage missing or unsafe",409)
+        if entry.get("identity")!=[local.stat().st_dev,local.stat().st_ino]:
+            raise AppError("Group installed storage identity changed",409)
+        assert_no_nested_mounts(local)
+        assert_no_nested_mounts(stage)
+        for c in client.containers():
+            info=client.inspect_container(c["Id"])
+            for mount in info.get("Mounts",[]):
+                source=str(mount.get("Source") or "")
+                if agent_inspect(info) and (source,mount.get("Destination")) in {("/mnt","/host/mnt"),("/var/lib/docker/volumes","/host/var/lib/docker/volumes")}:
+                    continue
+                if source.startswith("/") and paths_overlap(local,HOST_PREFIX/source.lstrip("/")):
+                    raise AppError("Group storage acquired a container user",409)
+        local.rename(target)
+        entry["rolled_back"]=True
+        backup_save(job)
+    return True
+
+
 def group_restore_worker(job,payload):
     import fcntl
     lock=None
@@ -4787,9 +4858,11 @@ def group_restore_worker(job,payload):
             local=host_to_local(entry["source"])
             if local.exists():
                 raise AppError("Destination storage became occupied",409)
+            source=Path(entry["stage"])/local.name
+            entry["identity"]=[source.stat().st_dev,source.stat().st_ino]
             entry["installing"]=True
             backup_save(job)
-            (Path(entry["stage"])/local.name).rename(local)
+            source.rename(local)
             entry["installed"]=True
             backup_save(job)
         new_ids={}
@@ -4810,9 +4883,15 @@ def group_restore_worker(job,payload):
                 raise AppError("Unexpected running group member",409)
         job.update(status="completed",phase="completed",detail="Group recreated stopped; start provider first after fencing original source",units_done=None,units_total=None)
     except Exception as exc:
-        # Keep all staged/installed data and ownership records on failure. Never
-        # automatically start or remove a partially created dependency group.
-        job.update(status="recovery_required" if job.get("group_storage") or job.get("group_create_intents") else "failed",phase="recovery_required" if job.get("group_storage") or job.get("group_create_intents") else "failed",error=str(exc))
+        try:
+            if job.get("group_storage") or job.get("group_create_intents"):
+                backup_progress(job,"recovering","Rolling back owned stopped group members")
+                group_restore_rollback(job,DockerClient())
+                job.update(status="rolled_back",phase="rolled_back",detail="Owned containers removed; recovered data retained in staging",error=str(exc))
+            else:
+                job.update(status="failed",phase="failed",error=str(exc))
+        except Exception as recovery:
+            job.update(status="recovery_required",phase="recovery_required",error=str(exc),recovery_errors=[str(recovery)])
     finally:
         backup_save(job)
         if lock:

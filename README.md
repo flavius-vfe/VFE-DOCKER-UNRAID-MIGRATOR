@@ -124,3 +124,7 @@ For missing destination containers, existing independent bind directories can no
 ### Optional permanent deletion after cross-server recovery
 
 For missing cross-server containers with existing unused bind directories, choose Preserve (default safe option) or Delete existing data. Deletion requires typing DELETE ORIGINAL DATA, exact path approval and successful stopped-container recreation before cleanup. The original data remains available for rollback until the restore is committed; cleanup never triggers rollback after deletion begins. Cleanup failures are reported separately. The recovered container is not runtime-health-tested because it remains stopped. Backup archives are retained. Existing containers, shared storage and named volumes are not eligible for this deletion option.
+
+### Transactional group rollback preview
+
+On a caught group restoration failure, the agent removes only stopped containers labeled with the current restore job, in reverse dependency order, and returns installed bind directories to their private staging locations after validating directory identity and container usage. No recovered files are deleted. Running or unrelated containers, external network consumers, conflicting paths and uncertain ownership block rollback and require manual recovery. Interrupted jobs across agent restarts still require manual recovery; automatic startup and cleanup are intentionally not enabled.

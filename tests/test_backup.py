@@ -209,3 +209,38 @@ class BackupTests(unittest.TestCase):
         m.require_restore_storage_approval(payload,info,items)
         with self.assertRaises(m.AppError):
             m.require_restore_storage_approval(payload,{"_restore_cross_server":False},items)
+
+    def test_group_rollback_refuses_unowned_container(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_container.return_value={"Config":{"Labels":{"vfe.restore.job":"different"}},"State":{"Running":False}}
+        with patch.object(m,"find_container_by_name",return_value={"Id":"demo"}):
+            with self.assertRaises(m.AppError):
+                m.group_restore_rollback({"id":"job","group_create_intents":["demo"]},client)
+        client.remove_container.assert_not_called()
+
+    def test_group_rollback_refuses_running_container(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_container.return_value={"Config":{"Labels":{"vfe.restore.job":"job"}},"State":{"Running":True}}
+        with patch.object(m,"find_container_by_name",return_value={"Id":"demo"}):
+            with self.assertRaises(m.AppError):
+                m.group_restore_rollback({"id":"job","group_create_intents":["demo"]},client)
+        client.remove_container.assert_not_called()
+
+    def test_group_rollback_moves_owned_storage_back_to_stage(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            local=root/"app"
+            local.mkdir()
+            (local/"data").write_text("keep")
+            stage=root/".vfe-restore-group-job-0"
+            stage.mkdir()
+            entry={"source":"/mnt/user/appdata/app","stage":str(stage),"installing":True,"identity":[local.stat().st_dev,local.stat().st_ino]}
+            client=MagicMock()
+            client.containers.return_value=[]
+            with patch.object(m,"host_to_local",return_value=local),patch.object(m,"backup_save"):
+                m.group_restore_rollback({"id":"job","group_storage":[entry]},client)
+            self.assertFalse(local.exists())
+            self.assertEqual((stage/"app"/"data").read_text(),"keep")
