@@ -172,3 +172,7 @@ The restore chooser can explicitly create a new private Docker bridge with an un
 ### Multiple network attachments preview
 
 Standalone missing-container and alternate-name restores can map 2–8 archived networks one-to-one onto distinct existing user-defined local bridge networks. The primary network is preserved by mapping; automatic IP assignment only, with no archived aliases or static addresses. All destination identities are rechecked before creation, and Docker inspection must retain the requested attachments. The container remains stopped. No incomplete Unraid XML is generated for multi-network containers; review manually before Edit/Apply. Default bridge, host, macvlan/ipvlan multi-attachments, network creation during multi-network recovery, Compose and dependency groups are excluded. Live Docker Engine compatibility testing required.
+
+### Configuration fidelity correction
+
+For backups whose image reference is an image ID, use the verified archived XML repository when available. Use that tag for container creation only if it resolves locally to the exact archived image ID; otherwise retain ID-based creation. Verify the resulting image and expected mounts. An exact Docker socket mapping present in archived XML but missing in Docker inspect can be explicitly opted into for new containers; it grants host-level control. Ports remain opt-in for remapped/alternate recovery. Regenerated XML variables are visible as requested; protect access to templates because secrets are not masked. Existing recovered containers are not modified automatically.

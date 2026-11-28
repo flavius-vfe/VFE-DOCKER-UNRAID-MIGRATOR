@@ -317,7 +317,7 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(root.findtext("Name"),"new")
         self.assertEqual([(x.get("Target"),x.text) for x in root.findall("Config") if x.get("Type")=="Port"],[("8080","7177")])
         self.assertEqual(root.find("Config[@Type='Path']").text,"/mnt/user/appdata/new")
-        self.assertEqual(root.find("Config[@Type='Variable']").get("Mask"),"true")
+        self.assertEqual(root.find("Config[@Type='Variable']").get("Mask"),"false")
     def test_recovered_template_rejects_opaque_arguments(self):
         with self.assertRaises(m.AppError):
             m.recovered_unraid_xml("<Container><ExtraParams>--custom</ExtraParams></Container>",{},{"image":"demo:latest"},"new")
@@ -396,3 +396,11 @@ class BackupTests(unittest.TestCase):
         for mapping in ({"front":{"name":"new","id":"id"}},{"front":{"name":"new","id":"id"},"back":{"name":"new","id":"id"}}):
             with self.assertRaises(m.AppError):
                 m.plan_restore_network_attachments(info,mapping,client)
+
+    def test_restore_repository_from_archived_xml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            (folder/"my-demo.xml").write_text("<Container><Name>demo</Name><Repository>example/demo:latest</Repository><Config Type='Path' Target='/var/run/docker.sock'>/var/run/docker.sock</Config></Container>")
+            manifest={"container_name":"demo","image":"sha256:"+"a"*64}
+            self.assertEqual(m.backup_restore_repository(manifest,folder),"example/demo:latest")
+            self.assertTrue(m.archived_socket_option({"Mounts":[]},manifest,folder))

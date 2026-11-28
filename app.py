@@ -4437,7 +4437,7 @@ def validate_recreate_config(info, manifest, folder, client, group_provider=Fals
         if kind not in {"bind","volume"} or (source,target,kind,mount.get("Name") if kind=="volume" else None) not in archived:
             raise AppError("Archived mount is not covered by backup",409)
     if not client.inspect_image(image) and not manifest.get("image_archive"):
-        ref=manifest.get("image")
+        ref=backup_restore_repository(manifest,folder)
         if not ref or registry_image_status(ref).get("status")!="available":
             raise AppError("Exact image missing and no reachable registry reference or image archive",409)
     template=safe_backup_child(folder,"my-"+backup_component(name)+".xml")
@@ -4446,6 +4446,31 @@ def validate_recreate_config(info, manifest, folder, client, group_provider=Fals
         if root.tag!="Container" or root.findtext("Name")!=name:
             raise AppError("Invalid archived Unraid template",409)
     return True
+
+
+def backup_restore_repository(manifest,folder):
+    reference=str(manifest.get("image") or "")
+    if not IMAGE_ID_RE.fullmatch(reference) and reference:
+        return reference
+    template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
+    if template.is_file():
+        root=ET.parse(template).getroot()
+        if root.tag=="Container" and root.findtext("Name")==manifest["container_name"]:
+            candidate=(root.findtext("Repository") or "").strip()
+            if candidate and not IMAGE_ID_RE.fullmatch(candidate) and not candidate.startswith("-"):
+                return validate_explicit_image_reference(candidate)
+    return reference
+
+
+def archived_socket_option(info,manifest,folder):
+    if any(backup_runtime_dependency(m) and m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])):
+        return False
+    template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
+    if not template.is_file():
+        return False
+    root=ET.parse(template).getroot()
+    return root.tag=="Container" and root.findtext("Name")==manifest["container_name"] and any(
+        n.get("Type")=="Path" and n.get("Target")=="/var/run/docker.sock" and (n.text or "").strip()=="/var/run/docker.sock" for n in root.findall("Config"))
 
 
 def recreate_image(client,manifest,folder):
@@ -4458,7 +4483,7 @@ def recreate_image(client,manifest,folder):
             archive=safe_backup_child(archive,part)
         subprocess.run(["docker","image","load","-i",str(archive)],check=True,timeout=TRANSFER_TIMEOUT)
     else:
-        ref=validate_explicit_image_reference(manifest["image"])
+        ref=validate_explicit_image_reference(backup_restore_repository(manifest,folder))
         if ref.startswith("-"):
             raise AppError("Invalid image reference",400)
         subprocess.run(["docker","image","pull",ref],check=True,timeout=IMAGE_PULL_TIMEOUT)
@@ -4471,7 +4496,7 @@ def recreate_payload(info,manifest,job_id):
     config=info.get("Config") or {}
     allowed={"User","Env","Cmd","Entrypoint","WorkingDir","ExposedPorts","Labels","Healthcheck","StopSignal","StopTimeout","Tty","OpenStdin","StdinOnce","AttachStdin","AttachStdout","AttachStderr","Domainname","Shell"}
     result={k:copy.deepcopy(v) for k,v in config.items() if k in allowed and v is not None}
-    result["Image"]=manifest["image_id"]
+    result["Image"]=info.get("_restore_verified_reference") or manifest["image_id"]
     result["Labels"]={**(result.get("Labels") or {}),"vfe.restore.job":job_id}
     host=sanitize_host_config(info.get("HostConfig") or {})
     host["RestartPolicy"]={"Name":"no","MaximumRetryCount":0}
@@ -4661,6 +4686,13 @@ def restore_plan(payload, group_provider=False):
         info["_restore_selectable_ports"]=sorted(original_ports)
     if recreate:
         validate_recreate_config(info, manifest, folder, client, group_provider)
+        info["_restore_repository"]=backup_restore_repository(manifest,folder)
+        if payload.get("restore_template_socket") is True:
+            if not archived_socket_option(info,manifest,folder) or payload.get("socket_confirmed") is not True:
+                raise AppError("Archived template Docker socket requires explicit approval",409)
+            mount={"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","Mode":"rw","RW":True}
+            validate_backup_runtime_dependency(backup_runtime_dependency(mount))
+            info.setdefault("Mounts",[]).append(mount)
     remap=alternate_restore_config(info,manifest,alternate,payload.get("alternate_storage")) if alternate else {}
     if not alternate and ("alternate_storage" in payload or ("alternate_ports" in payload and not info.get("_restore_network_id"))):
         raise AppError("Custom storage and ports require alternate recovery",400)
@@ -4930,7 +4962,7 @@ def recovered_unraid_xml(xml_text,info,manifest,name):
     for tag in ("ExtraParams","PostArgs","Requires"):
         if (root.findtext(tag) or "").strip():
             raise AppError("Template contains custom arguments or requirements; manual review required",409)
-    image=manifest.get("image")
+    image=info.get("_restore_repository") or manifest.get("image")
     if not isinstance(image,str) or not image:
         raise AppError("Missing original repository reference",409)
     for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":info.get("_restore_ipv4",""),"WebUI":"","TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
@@ -4961,7 +4993,7 @@ def recovered_unraid_xml(xml_text,info,manifest,name):
         key,sep,value=variable.partition("=")
         if not sep or not key:
             raise AppError("Unsupported environment entry",409)
-        config("Variable",key,value,"","true")
+        config("Variable",key,value,"","false")
     return minidom.parseString(ET.tostring(root,encoding="utf-8")).toprettyxml(indent="  ")
 
 
@@ -5137,8 +5169,21 @@ def restore_worker(job,payload):
             job["phase"]="recreating"
             job["create_pending"]=True
             backup_save(job)
+            reference=info.get("_restore_repository")
+            tagged=client.inspect_image(reference) if reference and not IMAGE_ID_RE.fullmatch(reference) else None
+            if tagged and tagged.get("Id")==manifest["image_id"]:
+                info["_restore_verified_reference"]=reference
             cid=client.create_container(target_name,recreate_payload(info,manifest,job["id"]))
             job["created_container"]=cid
+            backup_save(job)
+            observed=client.inspect_container(cid)
+            if observed.get("Image")!=manifest["image_id"]:
+                raise AppError("Created container image differs from exact backup image",409)
+            expected_mounts={(m.get("Source"),m.get("Destination")) for m in info.get("Mounts",[])}
+            actual_mounts={(m.get("Source"),m.get("Destination")) for m in observed.get("Mounts",[])}
+            if not expected_mounts<=actual_mounts:
+                raise AppError("Created container is missing expected mount mappings",409)
+            job["configuration_note"]="Exact image and expected mount mappings verified; published ports: "+str((observed.get("HostConfig") or {}).get("PortBindings") or {})
             backup_save(job)
             if info.get("_restore_networks"):
                 observed=client.inspect_container(cid)
@@ -5751,7 +5796,7 @@ class Handler(BaseHTTPRequestHandler):
                 host=info.get("HostConfig") or {}
                 mode=host.get("NetworkMode","bridge")
                 dependent=mode.startswith("container:") or bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
-                self._json(200,{"destination":public_server_info(),"existing":bool(existing),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
+                self._json(200,{"destination":public_server_info(),"existing":bool(existing),"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
             elif path == "/api/restores/group-plan":
                 members=plan_group_restore(payload)
                 self._json(200,{"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
@@ -5759,7 +5804,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"repository":info.get("_restore_repository",""),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":
