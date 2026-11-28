@@ -1440,6 +1440,7 @@ async function openRestoreOptions(id){
     const fmt=(key,v)=>{
       if(v==null||v==="")return "Not set";
       if(key==="Ports")return Object.entries(v).flatMap(([k,bs])=>(bs||[]).map(b=>(!b.HostIp||b.HostIp==="0.0.0.0"?"All interfaces":b.HostIp)+":"+b.HostPort+" → "+k)).join("\n")||"Not published";
+      if(key==="Runtime dependencies")return v.map(d=>d.source+" → "+d.target+" ("+d.mode+")").join("\n")||"None recorded";
       if(key==="Mounts")return v.map(m=>m.source+" → "+m.target+" ("+m.mode+")").join("\n")||"None";
       if(key==="Restart policy")return v.Name||"no";
       if(key==="Memory limit (bytes)"||key==="CPU limit (nano CPUs)")return v===0?"Unlimited":key.startsWith("Memory")?(v/1048576)+" MiB":(v/1e9)+" CPUs";
@@ -1456,6 +1457,20 @@ async function openRestoreOptions(id){
       }
       for(const m of p.comparison||[]){
         el("h4",m.name,settings);
+        const access=section("Application ports and runtime dependencies · "+m.name,settings);
+        const driver=m.network_driver||p.network_driver||"";
+        const mode=m.proposed["Network mode"];
+        const direct=["ipvlan","macvlan"].includes(driver);
+        const service=m.proposed["Service ports"]||[];
+        el("p",direct?"Direct container IP access; host port publication is not used.":mode==="host"?"Host networking: services use the server IP directly.":mode==="none"?"No network access.":mode.startsWith("container:")?"Shared network namespace: review provider ports.":"Bridge networking: access through published host ports.",access);
+        for(const key of service){const bs=m.proposed.Ports?.[key]||[];const ip=typeof m.proposed.IPv4==="string"&&/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(m.proposed.IPv4)?m.proposed.IPv4:null;const port=key.split("/")[0];let hint=direct?(ip?ip+":"+port:"Container IP after startup:"+port):mode==="host"?(p.destination.lan_ip||"Server IP")+":"+port:bs.map(b=>(b.HostIp&&b.HostIp!=="0.0.0.0"?b.HostIp:p.destination.lan_ip||"Server IP")+":"+b.HostPort).join(", ");el("p",key+" · "+(hint||"No published endpoint")+" (expected; not connectivity tested)",access);}
+        if(!service.length)el("p","No declared service ports in Docker metadata; application may still listen on other ports.",access);
+        const deps=m.proposed["Runtime dependencies"]||[];
+        for(const dep of deps)el("p",dep.kind+" · "+dep.source+" → "+dep.target+" ("+dep.mode+")",access);
+        const missing=(m.original["Runtime dependencies"]||[]).filter(x=>!deps.some(y=>y.kind===x.kind&&y.target===x.target));
+        for(const dep of missing)el("p","WARNING: archived runtime dependency missing from proposed configuration: "+dep.target,access);
+        if(m.template_socket&&!deps.some(x=>x.kind==="docker_socket"))el("p","WARNING: archived XML requests Docker socket but proposed container does not include it. For eligible new containers enable the socket option above; otherwise review manually.",access);
+        if(!deps.length&&!missing.length&&!m.template_socket)el("p","No supported host runtime dependencies recorded.",access);
         const table=el("table",null,settings);table.className="restore-comparison-table";
         const head=el("tr",null,table);for(const title of ["Setting","Original backup",...(m.current?["Current destination"]:[]),"Proposed"])el("th",title,head);
         const advanced=section("Advanced settings · "+m.name,settings,true);
@@ -1472,7 +1487,7 @@ async function openRestoreOptions(id){
         const editable={"Repository":"repository","CPU shares":"cpu_shares","CPU limit (nano CPUs)":"nano_cpus","Memory limit (bytes)":"memory"};
         for(const key of Object.keys(m.original)){
           if(key==="Environment")continue;
-          const tableTarget=["Name","Repository","Exact image ID","Network mode","Network attachments","IPv4","Ports","Mounts","Restart policy"].includes(key)?table:advTable;
+          const tableTarget=["Name","Repository","Exact image ID","Network mode","Network attachments","IPv4","Service ports","Ports","Mounts","Runtime dependencies","Restart policy"].includes(key)?table:advTable;
           const row=el("tr",null,tableTarget);el("th",key,row);
           el("td",fmt(key,m.original[key]),row);if(m.current)el("td",fmt(key,m.current[key]),row);
           const td=el("td",null,row);

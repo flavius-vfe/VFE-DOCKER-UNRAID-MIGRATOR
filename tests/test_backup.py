@@ -463,3 +463,15 @@ class BackupTests(unittest.TestCase):
         info={"Config":{"Env":["TZ=UTC"]}}
         m.adapt_restored_host_metadata(info,"Tower4","recovered")
         self.assertEqual(info["Config"]["Env"],["TZ=UTC"])
+
+    def test_restore_service_ports_separate_from_publication(self):
+        info={"Config":{"ExposedPorts":{"8080/tcp":{},"53/udp":{}}},"HostConfig":{"NetworkMode":"br0","PortBindings":{}},"_restore_network_driver":"ipvlan","_restore_ipv4":"192.168.0.33"}
+        view=m.restore_configuration_view(info)
+        self.assertEqual(view["Service ports"],["53/udp","8080/tcp"])
+        self.assertEqual(view["Ports"],{})
+        root=m.ET.fromstring("<Container><WebUI>http://[IP]:[PORT:8080]/</WebUI></Container>")
+        self.assertEqual(m.recovered_webui(root,info),"http://[IP]:8080/")
+        self.assertEqual(m.recovered_webui(root,{"Config":{"ExposedPorts":{"8080/tcp":{}}}}),"")
+    def test_restore_dependency_view_is_generic(self):
+        info={"Mounts":[{"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","Mode":"rw"},{"Type":"bind","Source":"/lib/modules","Destination":"/lib/modules","Mode":"ro"}]}
+        self.assertEqual({d["kind"] for d in m.restore_dependency_view(info)},{"docker_socket","kernel_modules"})

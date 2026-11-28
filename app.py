@@ -5018,7 +5018,7 @@ def recovered_unraid_xml(xml_text,info,manifest,name):
     image=info.get("_restore_repository") or manifest.get("image")
     if not isinstance(image,str) or not image:
         raise AppError("Missing original repository reference",409)
-    for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":info.get("_restore_ipv4",""),"WebUI":"","TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
+    for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":info.get("_restore_ipv4",""),"WebUI":recovered_webui(root,info),"TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
         node=root.find(tag)
         if node is None:
             node=ET.SubElement(root,tag)
@@ -5585,6 +5585,8 @@ def restored_configuration_report(info,observed,manifest,name,network_mode=None)
     check("Mount mappings and access",mounts(info.get("Mounts",[]),True)<=mounts(observed.get("Mounts",[])))
     check("Environment values",all(env(actual.get("Env")).get(k)==v for k,v in env(expected.get("Env")).items()))
     check("Published ports",ports(host)==ports(actual_host))
+    check("Declared service ports",set(expected.get("ExposedPorts") or {})<=set(actual.get("ExposedPorts") or {}))
+    check("Runtime dependencies",all(d in restore_dependency_view(observed) for d in restore_dependency_view(info)))
     mode=network_mode or host.get("NetworkMode","bridge")
     observed_mode=actual_host.get("NetworkMode","bridge")
     check("Network mode",observed_mode==mode or {observed_mode,mode}=={"default","bridge"})
@@ -5639,6 +5641,35 @@ def verify_recreated_config(info,observed):
             raise AppError("Recovered resource limit differs: "+field,409)
 
 
+def restore_service_ports(info):
+    config=info.get("Config") or {}
+    host=info.get("HostConfig") or {}
+    return sorted(k for k in set(config.get("ExposedPorts") or {})|set(host.get("PortBindings") or {})|set(info.get("_restore_selectable_ports") or []) if re.fullmatch(r"[0-9]{1,5}/(?:tcp|udp|sctp)",k) and 1<=int(k.split("/")[0])<=65535)
+
+
+def restore_dependency_view(info):
+    return sorted([{"kind":d["kind"],"source":d["source"],"target":d["target"],"mode":d["restore_mode"]} for m in info.get("Mounts",[]) if (d:=backup_runtime_dependency(m))],key=lambda d:d["target"])
+
+
+def recovered_webui(root,info):
+    # Only reuse a recognizable archived HTTP(S) WebUI port, never guess a protocol.
+    old=(root.findtext("WebUI") or "").strip()
+    match=re.fullmatch(r"(https?)://\[IP\]:\[PORT:([0-9]{1,5})\](/[^\s<>]*)?",old)
+    if not match:
+        return ""
+    scheme,port,path=match.groups()
+    if port+"/tcp" not in restore_service_ports(info):
+        return ""
+    host=info.get("HostConfig") or {}
+    driver=info.get("_restore_network_driver")
+    bindings=(host.get("PortBindings") or {}).get(port+"/tcp") or []
+    if driver in {"ipvlan","macvlan"} or host.get("NetworkMode")=="host":
+        return scheme+"://[IP]:"+port+(path or "")
+    if len(bindings)==1 and bindings[0].get("HostPort") and bindings[0].get("HostIp","") in {"","0.0.0.0"}:
+        return old
+    return ""
+
+
 def restore_configuration_view(info,name=None,repository=None,planned=False):
     config=info.get("Config") or {}
     host=info.get("HostConfig") or {}
@@ -5651,7 +5682,9 @@ def restore_configuration_view(info,name=None,repository=None,planned=False):
         "Network mode":host.get("NetworkMode","bridge"),
         "Network attachments":sorted(v["name"] for v in attachments.values()) if attachments else ([host.get("NetworkMode","bridge")] if info.get("_restore_network_id") else sorted(networks)),
         "IPv4":info.get("_restore_ipv4") or ("Automatic" if info.get("_restore_network_id") else {k:((v.get("IPAMConfig") or {}).get("IPv4Address") or v.get("IPAddress") or "Automatic") for k,v in networks.items()}),
+        "Service ports":restore_service_ports(info),
         "Ports":host.get("PortBindings") or {},
+        "Runtime dependencies":restore_dependency_view(info),
         "Mounts":sorted([{"source":m.get("Source"),"target":m.get("Destination"),"type":m.get("Type"),"mode":(backup_runtime_dependency(m) or {}).get("restore_mode") if planned and backup_runtime_dependency(m) else m.get("Mode") or ("rw" if m.get("RW",True) else "ro")} for m in info.get("Mounts",[])],key=lambda m:str(m["target"])),
         "Environment":sorted(config.get("Env") or []),
         "Privileged":bool(host.get("Privileged")),
@@ -5684,7 +5717,7 @@ def restore_comparison_member(manifest,folder,info,items,group=False):
         proposed["Restart policy"]={"Name":"no","MaximumRetryCount":0}
     if group and manifest.get("network_provider"):
         proposed["Network mode"]="container: recovered provider "+manifest["network_provider"]
-    return {"editable":bool(info.get("_restore_recreate") and not group),"backup_id":manifest["backup_id"],"origin":manifest["server_name"],"name":name,
+    return {"template_socket":archived_socket_option(archived,manifest,folder),"network_driver":info.get("_restore_network_driver",""),"editable":bool(info.get("_restore_recreate") and not group),"backup_id":manifest["backup_id"],"origin":manifest["server_name"],"name":name,
             "original":restore_configuration_view(archived,repository=backup_restore_repository(manifest,folder)),
             "current":restore_configuration_view(current) if current else None,
             "current_id":current.get("Id") if current else None,"proposed":proposed,
