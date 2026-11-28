@@ -4320,12 +4320,54 @@ def plan_restore_bridge_creation(client,spec):
     return {"Name":name,"Driver":"bridge","IPAM":{"Driver":"default","Config":[{"Subnet":str(subnet)}]}}
 
 
+def plan_restore_network_attachments(info,mapping,client):
+    host=info.get("HostConfig") or {}
+    original=host.get("NetworkMode","bridge")
+    source=(info.get("NetworkSettings") or {}).get("Networks") or {}
+    if original in {"host","none"} or original.startswith("container:") or not 2<=len(source)<=8:
+        raise AppError("Multi-network mapping requires 2–8 standalone archived networks",409)
+    if not isinstance(mapping,dict) or set(mapping)!=set(source):
+        raise AppError("Map every archived network exactly once",400)
+    primary=original if original in source else "bridge" if original=="default" and "bridge" in source else next((name for name,ep in source.items() if ep.get("NetworkID")==original),None)
+    if not primary:
+        raise AppError("Cannot identify archived primary network",409)
+    result={}
+    ids=set()
+    for name in [primary]+sorted(set(source)-{primary}):
+        spec=mapping[name]
+        if not isinstance(spec,dict) or set(spec)!={"name","id"} or not all(isinstance(v,str) and v for v in spec.values()):
+            raise AppError("Invalid destination network mapping",400)
+        found=client.inspect_network(spec["name"])
+        if not found or found.get("Name")!=spec["name"] or found.get("Id")!=spec["id"] or found.get("Scope")!="local" or found.get("Ingress") or found.get("Driver")!="bridge" or found.get("Name")=="bridge":
+            raise AppError("Multi-network restore requires existing user-defined local bridge networks",409)
+        if found["Id"] in ids:
+            raise AppError("Each archived network needs a distinct destination network",409)
+        ids.add(found["Id"])
+        result[name]={"name":found["Name"],"id":found["Id"]}
+    return result,primary
+
+
 def apply_restore_network(info,payload,client):
     host=info.get("HostConfig") or {}
     original=host.get("NetworkMode","bridge")
     networks=(info.get("NetworkSettings") or {}).get("Networks") or {}
+    if payload.get("restore_networks") is not None:
+        if any(payload.get(k) is not None for k in ("restore_network","restore_create_network","restore_ipv4")):
+            raise AppError("Do not combine single and multiple network settings",400)
+        if payload.get("restore_networks_confirmed") is not True:
+            raise AppError("Explicitly confirm all network mappings",409)
+        mapping,primary=plan_restore_network_attachments(info,payload["restore_networks"],client)
+        host["NetworkMode"]=mapping[primary]["name"]
+        host["PortBindings"]={}
+        host["PublishAllPorts"]=False
+        info["HostConfig"]=host
+        info["NetworkSettings"]={"Networks":{}}
+        info["_restore_network_id"]=mapping[primary]["id"]
+        info["_restore_network_driver"]="bridge"
+        info["_restore_networks"]=mapping
+        return
     if original.startswith("container:") or len(networks)>1:
-        raise AppError("Dependency or multi-network recovery requires group support",409)
+        raise AppError("Select explicit mappings for every archived network",409)
     selected=payload.get("restore_network")
     creation=payload.get("restore_create_network")
     if creation is not None:
@@ -4443,7 +4485,9 @@ def recreate_payload(info,manifest,job_id):
         mode=dependency["restore_mode"] if dependency else (m.get("Mode") or ("rw" if m.get("RW",True) else "ro"))
         host["Binds"].append(source+":"+target+":"+mode)
     result["HostConfig"]=host
-    if info.get("_restore_network_id") and host["NetworkMode"] not in {"bridge","none","default"}:
+    if info.get("_restore_networks"):
+        result["NetworkingConfig"]={"EndpointsConfig":{v["name"]:{} for v in info["_restore_networks"].values()}}
+    elif info.get("_restore_network_id") and host["NetworkMode"] not in {"bridge","none","default"}:
         endpoint={"IPAMConfig":{"IPv4Address":info["_restore_ipv4"]}} if info.get("_restore_ipv4") else {}
         result["NetworkingConfig"]={"EndpointsConfig":{host["NetworkMode"]:endpoint}}
     return result
@@ -4609,7 +4653,7 @@ def restore_plan(payload, group_provider=False):
             raise AppError("Cannot restore into an automatically removed container",409)
     if payload.get("restore_ipv4") and payload.get("restore_network") is None:
         raise AppError("Static IPv4 requires explicit destination network selection",400)
-    if payload.get("restore_network") is not None or payload.get("restore_create_network") is not None:
+    if any(payload.get(k) is not None for k in ("restore_network","restore_create_network","restore_networks")):
         if not recreate or replace or group_provider:
             raise AppError("Network selection is only supported for missing or alternate standalone containers",409)
         original_ports=set(((info.get("HostConfig") or {}).get("PortBindings") or {}).keys())|set(((info.get("Config") or {}).get("ExposedPorts") or {}).keys())
@@ -4922,6 +4966,8 @@ def recovered_unraid_xml(xml_text,info,manifest,name):
 
 
 def install_recovered_template(job,folder,info,manifest,name):
+    if info.get("_restore_networks"):
+        return "Multi-network configuration requires manual Unraid template review; no incomplete XML generated"
     archive=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
     if not archive.is_file():
         return "Archived XML unavailable; manual template creation required"
@@ -5009,7 +5055,7 @@ def restore_worker(job,payload):
         # Re-run preflight after extraction, before any live storage mutation.
         _,_,fresh_info,fresh_items=restore_plan(payload)
         require_restore_storage_approval(payload,fresh_info,fresh_items)
-        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or fresh_info.get("_restore_create_network")!=info.get("_restore_create_network") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or fresh_info.get("_restore_create_network")!=info.get("_restore_create_network") or fresh_info.get("_restore_networks")!=info.get("_restore_networks") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
         if info.get("_restore_create_network"):
             backup_progress(job,"network","Creating approved destination bridge network")
@@ -5078,6 +5124,10 @@ def restore_worker(job,payload):
                     local.rename(local.parent/entry["original"])
                 (local.parent/entry["stage"]/local.name).rename(local)
         if recreate:
+            for mapping in info.get("_restore_networks",{}).values():
+                network=client.inspect_network(mapping["name"])
+                if not network or network.get("Id")!=mapping["id"] or network.get("Driver")!="bridge":
+                    raise AppError("Mapped network changed before creation",409)
             if info.get("_restore_network_id"):
                 network=client.inspect_network(info["HostConfig"]["NetworkMode"])
                 if not network or network.get("Id")!=info["_restore_network_id"]:
@@ -5089,6 +5139,15 @@ def restore_worker(job,payload):
             backup_save(job)
             cid=client.create_container(target_name,recreate_payload(info,manifest,job["id"]))
             job["created_container"]=cid
+            backup_save(job)
+            if info.get("_restore_networks"):
+                observed=client.inspect_container(cid)
+                endpoints=(observed.get("NetworkSettings") or {}).get("Networks") or {}
+                expected={v["name"]:v["id"] for v in info["_restore_networks"].values()}
+                if set(endpoints)!=set(expected) or any(endpoints[name].get("NetworkID") not in {"",None,nid} for name,nid in expected.items()):
+                    raise AppError("Docker did not retain the requested network attachments",409)
+                job["restored_networks"]=expected
+                backup_save(job)
             job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")) and not cross_server and not alternate and not replace_id and not info.get("_restore_network_id"),"restart":{"Name":"no","MaximumRetryCount":0} if cross_server or alternate or replace_id or info.get("_restore_network_id") else ((info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"})}]
             if cross_server:
                 job["recovery_note"]="Recovered container is stopped with restart disabled. Confirm original source is fenced before manually starting. Unraid autostart must remain disabled."
@@ -5692,7 +5751,7 @@ class Handler(BaseHTTPRequestHandler):
                 host=info.get("HostConfig") or {}
                 mode=host.get("NetworkMode","bridge")
                 dependent=mode.startswith("container:") or bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
-                self._json(200,{"destination":public_server_info(),"existing":bool(existing),"group_count":group_count,"source_network":mode,"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
+                self._json(200,{"destination":public_server_info(),"existing":bool(existing),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
             elif path == "/api/restores/group-plan":
                 members=plan_group_restore(payload)
                 self._json(200,{"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
@@ -5700,7 +5759,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"network_selected":bool(info.get("_restore_network_id")),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

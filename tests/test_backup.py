@@ -377,3 +377,22 @@ class BackupTests(unittest.TestCase):
         with patch.object(m.Path,"read_text",return_value="Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00331DAC 00000000 0001 0 0 0 00FFFFFF 0 0 0\n"):
             with self.assertRaises(m.AppError):
                 m.plan_restore_bridge_creation(client,{"name":"recovery","subnet":"172.29.51.0/24"})
+
+    def test_multi_network_restore_mapping_and_payload(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_network.side_effect=lambda name:{"Name":name,"Id":name+"-id","Scope":"local","Driver":"bridge"}
+        info={"HostConfig":{"NetworkMode":"front"},"NetworkSettings":{"Networks":{"front":{},"back":{}}}}
+        mapping={"front":{"name":"new-front","id":"new-front-id"},"back":{"name":"new-back","id":"new-back-id"}}
+        m.apply_restore_network(info,{"restore_networks":mapping,"restore_networks_confirmed":True},client)
+        self.assertEqual(info["HostConfig"]["NetworkMode"],"new-front")
+        payload=m.recreate_payload(info,{"image_id":"sha256:"+"a"*64},"job")
+        self.assertEqual(payload["NetworkingConfig"]["EndpointsConfig"],{"new-front":{},"new-back":{}})
+    def test_multi_network_restore_rejects_missing_and_duplicate_mapping(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_network.return_value={"Name":"new","Id":"id","Scope":"local","Driver":"bridge"}
+        info={"HostConfig":{"NetworkMode":"front"},"NetworkSettings":{"Networks":{"front":{},"back":{}}}}
+        for mapping in ({"front":{"name":"new","id":"id"}},{"front":{"name":"new","id":"id"},"back":{"name":"new","id":"id"}}):
+            with self.assertRaises(m.AppError):
+                m.plan_restore_network_attachments(info,mapping,client)
