@@ -5004,9 +5004,9 @@ def restore_plan(payload, group_provider=False):
     version = matches[0]
     folder = host_to_local(version["path"])
     manifest = verify_backup_folder(folder)
+    # Archive origin is provenance, not a live network dependency. The actual
+    # communicating peers are authenticated at the remote API boundary.
     cross_server=manifest["server_id"] != load_state()["server_id"]
-    if cross_server:
-        get_peer(manifest["server_id"])
     alternate=payload.get("alternate_name")
     target_name=alternate or manifest["container_name"]
     if alternate and group_provider:

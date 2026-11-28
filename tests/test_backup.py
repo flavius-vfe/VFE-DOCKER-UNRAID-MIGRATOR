@@ -532,3 +532,12 @@ class BackupTests(unittest.TestCase):
         group["network_dependencies"]=[{"container_id":"other","provider_id":"c"}]
         with self.assertRaises(m.AppError):
             m.validate_independent_copy(manifest,group)
+
+    def test_restore_plan_does_not_require_original_server_pairing(self):
+        # Stop at the next planning boundary; an unpaired origin must not block it.
+        version={"id":"backup","path":"/mnt/user/backups/demo"}
+        manifest={"server_id":"lost-origin","container_name":"demo"}
+        with patch.object(m,"backup_catalog",return_value=[version]), patch.object(m,"host_to_local",return_value="/archive"), patch.object(m,"verify_backup_folder",return_value=manifest), patch.object(m,"load_state",return_value={"server_id":"destination","peers":{}}), patch.object(m,"get_peer",side_effect=AssertionError("Origin must not be contacted")) as peer, patch.object(m,"find_container_by_name",side_effect=m.AppError("Reached destination inventory",409)):
+            with self.assertRaisesRegex(m.AppError,"Reached destination inventory"):
+                m.restore_plan({"root":"/mnt/user/backups","id":"backup","path":version["path"]})
+            peer.assert_not_called()

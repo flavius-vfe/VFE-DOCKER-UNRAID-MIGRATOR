@@ -1629,7 +1629,7 @@ async function openRestoreConfiguration(id,remoteTarget=null,frozenBase=null){
         if(session!==restoreManagerSession||rev!==revision)return;
         if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
         draft=p;renderSettings(result);settings.open=true;error.textContent="Complete the proposed settings below, then select Validate configuration.";
-      }catch(e){if(session===restoreManagerSession&&rev===revision)error.textContent="Configuration preview: "+e.message;}
+      }catch(e){if(session===restoreManagerSession&&rev===revision){draft=null;readSettings=null;error.textContent="Configuration preview blocked: "+e.message;settings.replaceChildren();el("summary","2. Compare and configure",settings);el("p",e.message,settings);const retry=el("button","Retry configuration preview",settings);retry.className="secondary";retry.onclick=()=>{retry.disabled=true;loadPreview();};}}
       finally{if(session===restoreManagerSession&&rev===revision){previewPending=false;validate.disabled=!draft;}}
     }
     basic.addEventListener("input",()=>{refreshBasic();invalidate();draft=null;readSettings=null;validate.disabled=true;settings.replaceChildren();el("summary","2. Compare and configure",settings);el("p","Preparing updated settings. Previous detailed edits are reset when the recovery method or network changes.",settings);clearTimeout(previewTimer);previewTimer=setTimeout(loadPreview,350);});

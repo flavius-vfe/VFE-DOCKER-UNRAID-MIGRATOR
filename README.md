@@ -222,3 +222,11 @@ Restore opens with an explicit destination selector, not an already active local
 ### Transfer feedback and independent group members
 
 Existing archive transfer now accepts independent containers from multi-member backups, but rejects shared network providers/dependents and Compose-managed containers. Receiver retains original manifest identity and publishes a single-member group record; a later copy sharing that group timestamp is rejected rather than overwriting metadata. Full group transfer remains pending. Transfer requests create a queued job before expensive verification. The manager shows immediate submission state, live percent, transferred bytes, average speed, estimated transfer-only time, verification phase and expandable logs; successful transfer automatically rechecks and opens destination configuration. Failed or ambiguous requests require checking history before retry. Persistent job history is available locally; automatic wizard resumption after refresh is not yet implemented. HTTP and rsync remain supported.
+
+### Disaster recovery without original server pairing
+
+A verified archive may be restored even if its original server is offline, removed or unpaired. Archive origin remains unchanged and cross-server fencing approvals, destination identity, checksums, image validation and rollback protections remain in force. Actual communicating agents still require pairing for remote HTTP/rsync operations. Only restore trusted archives; checksums detect corruption, not malicious replacement of an entire archive and its manifest. Configuration preview failures display the reason and a retry control.
+
+### Development scope
+
+Persistent centralized operation history, complete multi-container backup transfer, remote group restoration, and notifications/operation hooks are excluded from the planned development scope. Existing local operation records and local group functionality remain unchanged. Standalone remote recovery and independent archive transfers remain supported. No HTTPS requirement is introduced.
