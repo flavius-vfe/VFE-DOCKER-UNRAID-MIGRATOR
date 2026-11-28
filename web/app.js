@@ -1125,7 +1125,13 @@ async function restoreBackupVersion(id,alternate=false,replace=false,permanent=f
       plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
       if(!confirm("Create stopped container "+plan.container+"? Network: "+(plan.network_name||"archived")+" · IPv4: "+(plan.static_ipv4||"automatic")+" . New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
     }
-    if(!await reviewRestoreComparison(plan))return;
+    while(true){
+      const review=await reviewRestoreComparison(plan,true);
+      if(!review)return;
+      if(review===true)break;
+      payload.configuration_edits={...(payload.configuration_edits||{}),...review};
+      plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
+    }
     payload.comparison_digest=plan.comparison_digest;
     if(!confirmRestoreDestination(plan,v,permanent?"Delete and replace":replace?"Replace container":alternate?"Restore as new":"Restore"))return;
     payload.destination_server_id=plan.destination.server_id;
@@ -1307,13 +1313,14 @@ async function openRestoreOptions(id){
   }catch(e){flash(e.message,"bad");}
 }
 
-function reviewRestoreComparison(plan){
+function reviewRestoreComparison(plan,allowEdit=false){
   return new Promise(resolve=>{
     if(!plan.comparison_digest||!Array.isArray(plan.comparison)||!plan.comparison.length){resolve(false);return;}
     const d=document.createElement("dialog");d.className="restore-storage-dialog restore-comparison-dialog";
     const heading=document.createElement("h3");heading.textContent="Review restore configuration";d.append(heading);
     const note=document.createElement("p");note.textContent="Destination: "+plan.destination.server_name+". Values below are visible, including environment secrets. Review carefully. Cancel to change settings through Restore.";d.append(note);
     const display=v=>v==null?"Not set":typeof v==="string"?v:JSON.stringify(v,null,2);
+    const edits={};const readers=[];
     for(const member of plan.comparison){
       const h=document.createElement("h4");h.textContent=member.name+" · "+member.origin+" → "+plan.destination.server_name;d.append(h);
       const table=document.createElement("table");table.className="restore-comparison-table";
@@ -1321,8 +1328,25 @@ function reviewRestoreComparison(plan){
       for(const title of ["Setting","Original backup",...(member.current?["Current destination"]:[]),"Proposed restore"]){const th=document.createElement("th");th.textContent=title;head.append(th);}table.append(head);
       for(const key of Object.keys(member.original)){
         const row=document.createElement("tr");const label=document.createElement("th");label.textContent=key;row.append(label);
-        for(const value of [member.original[key],...(member.current?[member.current[key]]:[]),member.proposed[key]]){
-          const td=document.createElement("td");const pre=document.createElement("pre");pre.textContent=display(value);td.append(pre);row.append(td);
+        const values=[member.original[key],...(member.current?[member.current[key]]:[]),member.proposed[key]];
+        for(const [index,value] of values.entries()){
+          const td=document.createElement("td");row.append(td);
+          const fields={"Repository":"repository","CPU shares":"cpu_shares","CPU limit (nano CPUs)":"nano_cpus","Memory limit (bytes)":"memory"};
+          if(allowEdit&&member.editable&&index===values.length-1&&(fields[key]||key==="Environment")){
+            const reset=document.createElement("button");reset.type="button";reset.className="secondary";reset.textContent="Reset to backup";
+            if(key==="Environment"){
+              const entries=(value||[]).map(v=>{const i=v.indexOf("=");return [v.slice(0,i),v.slice(i+1)];});
+              const old=Object.fromEntries((member.original[key]||[]).map(v=>{const i=v.indexOf("=");return [v.slice(0,i),v.slice(i+1)];}));
+              const inputs=entries.map(([k,v])=>{const label=document.createElement("label");label.textContent=k;const input=document.createElement("input");input.type="text";input.value=v;label.append(input);td.append(label);return [k,input];});
+              reset.onclick=()=>inputs.forEach(([k,input])=>{if(Object.hasOwn(old,k))input.value=old[k];});
+              readers.push(()=>{const result=Object.fromEntries(inputs.map(([k,input])=>[k,input.value]));if(JSON.stringify(result)!==JSON.stringify(Object.fromEntries(entries)))edits.environment=result;});
+            }else{
+              const input=document.createElement("input");input.type=key==="Repository"?"text":"number";input.value=value??0;if(input.type==="number"){input.min="0";input.step="1";}td.append(input);
+              reset.onclick=()=>{input.value=member.original[key]??0;};
+              readers.push(()=>{if(input.value!==String(value??0)){if(!input.checkValidity()||!input.value.trim())throw Error("Invalid "+key);edits[fields[key]]=input.type==="number"?Number(input.value):input.value.trim();}});
+            }
+            td.append(reset);
+          }else{const pre=document.createElement("pre");pre.textContent=display(value);td.append(pre);}
         }
         if(JSON.stringify(member.original[key])!==JSON.stringify(member.proposed[key]))row.className="restore-comparison-changed";
         table.append(row);
@@ -1331,7 +1355,7 @@ function reviewRestoreComparison(plan){
       const storage=document.createElement("p");storage.textContent="Storage: "+member.storage.map(x=>x.path+" ("+(x.exists?"exists":"new")+")").join("; ");d.append(storage);
     }
     const finish=value=>{d.close();d.remove();resolve(value);};
-    const approve=document.createElement("button");approve.className="primary";approve.textContent="Approve reviewed configuration";approve.onclick=()=>finish(true);
+    const approve=document.createElement("button");approve.className="primary";approve.textContent=allowEdit?"Validate edits / approve reviewed configuration":"Approve reviewed configuration";approve.onclick=()=>{try{for(const key of Object.keys(edits))delete edits[key];readers.forEach(read=>read());finish(Object.keys(edits).length?edits:true);}catch(e){alert(e.message);}};
     const cancel=document.createElement("button");cancel.className="secondary";cancel.textContent="Cancel / change settings";cancel.onclick=()=>finish(false);
     d.append(approve,cancel);d.addEventListener("cancel",e=>{e.preventDefault();finish(false);});document.body.append(d);d.showModal();
   });

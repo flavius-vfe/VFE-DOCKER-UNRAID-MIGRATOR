@@ -4626,6 +4626,45 @@ def alternate_port_bindings(info,requested,inventory):
     return result
 
 
+def apply_restore_config_edits(info,payload,client,manifest):
+    edits=payload.get("configuration_edits")
+    if edits is None:
+        return
+    if not info.get("_restore_recreate") or not isinstance(edits,dict) or set(edits)-{"environment","repository","cpu_shares","nano_cpus","memory"}:
+        raise AppError("Unsupported restore configuration edits",400)
+    config=info.setdefault("Config",{})
+    host=info.setdefault("HostConfig",{})
+    if "environment" in edits:
+        env=edits["environment"]
+        original=config.get("Env") or []
+        keys=[v.partition("=")[0] for v in original]
+        if not isinstance(env,dict) or len(keys)!=len(set(keys)) or set(env)!=set(keys):
+            raise AppError("Edit existing environment variables only; keys must match the archive",400)
+        if any(not isinstance(v,str) or "\x00" in v or len(v)>65536 for v in env.values()):
+            raise AppError("Invalid environment value",400)
+        config["Env"]=[k+"="+env[k] for k in keys]
+    if "repository" in edits:
+        ref=edits["repository"]
+        if not isinstance(ref,str) or len(ref)>512 or ref.startswith("-") or IMAGE_ID_RE.fullmatch(ref):
+            raise AppError("Enter an explicit repository tag or digest",400)
+        ref=validate_explicit_image_reference(ref)
+        local=client.inspect_image(ref)
+        if not local or local.get("Id")!=manifest["image_id"]:
+            raise AppError("Edited repository must already resolve locally to the exact archived image ID",409)
+        info["_restore_repository"]=ref
+    for key,field,minimum,maximum in (("cpu_shares","CpuShares",2,262144),("nano_cpus","NanoCpus",1000000,1000000000000),("memory","Memory",6291456,1099511627776)):
+        if key not in edits:
+            continue
+        value=edits[key]
+        if type(value) is not int or (value!=0 and not minimum<=value<=maximum):
+            raise AppError("Invalid resource limit: "+field,400)
+        if field=="NanoCpus" and value and (host.get("CpuQuota") or host.get("CpuPeriod")):
+            raise AppError("Archived CPU quota/period conflicts with NanoCPUs editing",409)
+        if field=="Memory" and value and (host.get("MemoryReservation",0)>value or 0<host.get("MemorySwap",0)<value):
+            raise AppError("Memory limit conflicts with archived reservation or swap",409)
+        host[field]=value
+
+
 def restore_plan(payload, group_provider=False):
     matches = [v for v in backup_catalog(str(payload.get("root") or "")) if v["id"] == payload.get("id") and v["path"] == payload.get("path")]
     if len(matches) != 1:
@@ -4771,6 +4810,10 @@ def restore_plan(payload, group_provider=False):
             raise AppError("Published ports require bridge networking",409)
         port_info={"HostConfig":{"PortBindings":{key:[] for key in info["_restore_port_options"]}}}
         info["HostConfig"]["PortBindings"]=alternate_port_bindings(port_info,requested,restore_inventory)
+    if payload.get("configuration_edits") is not None:
+        if group_provider:
+            raise AppError("Group configuration editing is not supported",409)
+        apply_restore_config_edits(info,payload,client,manifest)
     return version,folder,info,items
 
 
@@ -5185,7 +5228,8 @@ def restore_worker(job,payload):
             actual_mounts={(m.get("Source"),m.get("Destination")) for m in observed.get("Mounts",[])}
             if not expected_mounts<=actual_mounts:
                 raise AppError("Created container is missing expected mount mappings",409)
-            job["configuration_note"]="Exact image and expected mount mappings verified; published ports: "+str((observed.get("HostConfig") or {}).get("PortBindings") or {})
+            verify_recreated_config(info,observed)
+            job["configuration_note"]="Exact image, expected mounts, environment values, published ports and resource limits verified"
             backup_save(job)
             if info.get("_restore_networks"):
                 observed=client.inspect_container(cid)
@@ -5501,6 +5545,25 @@ def start_group_restore(payload):
         return job
 
 
+def verify_recreated_config(info,observed):
+    expected=info.get("Config") or {}
+    actual=observed.get("Config") or {}
+    def env_map(values):
+        return dict(v.split("=",1) for v in values or [] if "=" in v)
+    actual_env=env_map(actual.get("Env"))
+    if any(actual_env.get(k)!=v for k,v in env_map(expected.get("Env")).items()):
+        raise AppError("Recovered environment configuration differs from approved settings",409)
+    host=info.get("HostConfig") or {}
+    actual_host=observed.get("HostConfig") or {}
+    def ports(h):
+        return {k:sorted((str(b.get("HostIp") or "0.0.0.0"),str(b.get("HostPort") or "")) for b in v) for k,v in (h.get("PortBindings") or {}).items() if v}
+    if ports(host)!=ports(actual_host):
+        raise AppError("Recovered port bindings differ from approved settings",409)
+    for field in ("CpuShares","NanoCpus","Memory"):
+        if (host.get(field) or 0)!=(actual_host.get(field) or 0):
+            raise AppError("Recovered resource limit differs: "+field,409)
+
+
 def restore_configuration_view(info,name=None,repository=None,planned=False):
     config=info.get("Config") or {}
     host=info.get("HostConfig") or {}
@@ -5544,7 +5607,7 @@ def restore_comparison_member(manifest,folder,info,items,group=False):
         proposed["Restart policy"]={"Name":"no","MaximumRetryCount":0}
     if group and manifest.get("network_provider"):
         proposed["Network mode"]="container: recovered provider "+manifest["network_provider"]
-    return {"backup_id":manifest["backup_id"],"origin":manifest["server_name"],"name":name,
+    return {"editable":bool(info.get("_restore_recreate") and not group),"backup_id":manifest["backup_id"],"origin":manifest["server_name"],"name":name,
             "original":restore_configuration_view(archived,repository=backup_restore_repository(manifest,folder)),
             "current":restore_configuration_view(current) if current else None,
             "current_id":current.get("Id") if current else None,"proposed":proposed,

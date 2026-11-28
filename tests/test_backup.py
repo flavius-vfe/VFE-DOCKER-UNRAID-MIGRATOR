@@ -419,3 +419,20 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(view["Environment"],["TZ=Europe/Bucharest"])
         self.assertEqual(view["Mounts"][0]["target"],"/config")
         self.assertEqual(view["Ports"]["80/tcp"][0]["HostPort"],"8080")
+
+    def test_restore_configuration_edits_keep_exact_image_and_keys(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_image.return_value={"Id":"exact"}
+        info={"_restore_recreate":True,"Config":{"Env":["TZ=UTC"]},"HostConfig":{}}
+        m.apply_restore_config_edits(info,{"configuration_edits":{"environment":{"TZ":"Europe/Bucharest"},"repository":"demo:latest","memory":67108864}},client,{"image_id":"exact"})
+        self.assertEqual(info["Config"]["Env"],["TZ=Europe/Bucharest"])
+        self.assertEqual(info["HostConfig"]["Memory"],67108864)
+        self.assertEqual(info["_restore_repository"],"demo:latest")
+        with self.assertRaises(m.AppError):
+            m.apply_restore_config_edits(info,{"configuration_edits":{"environment":{"NEW":"x"}}},client,{"image_id":"exact"})
+        with self.assertRaises(m.AppError):
+            m.apply_restore_config_edits(info,{"configuration_edits":{"repository":"demo:latest"}},client,{"image_id":"different"})
+    def test_verify_recreated_config_detects_environment_mismatch(self):
+        with self.assertRaises(m.AppError):
+            m.verify_recreated_config({"Config":{"Env":["TOKEN=expected"]}},{"Config":{"Env":["TOKEN=other"]}})
