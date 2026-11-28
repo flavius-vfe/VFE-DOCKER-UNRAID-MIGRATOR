@@ -3892,13 +3892,14 @@ def validate_recreate_config(info, manifest, folder, client):
         raise AppError("Only standard single-network containers can be recreated in this beta",409)
     if host.get("VolumesFrom") or host.get("Links") or host.get("AutoRemove") or host.get("Mounts") or host.get("Devices") or host.get("DeviceRequests"):
         raise AppError("Archived container uses unsupported runtime dependencies",409)
-    archived={(m["source"],m["target"]) for m in manifest["mounts"] if m["type"]=="bind"}
+    archived={(m["source"],m["target"],m["type"],m.get("volume") if m["type"]=="volume" else None) for m in manifest["mounts"]}
     for mount in info.get("Mounts",[]):
         source=mount.get("Source")
         target=mount.get("Destination")
         if source=="/var/run/docker.sock" and mount.get("Type")=="bind":
             continue
-        if mount.get("Type")!="bind" or (source,target) not in archived:
+        kind=mount.get("Type")
+        if kind not in {"bind","volume"} or (source,target,kind,mount.get("Name") if kind=="volume" else None) not in archived:
             raise AppError("Archived mount is not covered by backup",409)
     if not client.inspect_image(image) and not manifest.get("image_archive"):
         ref=manifest.get("image")
@@ -3942,13 +3943,28 @@ def recreate_payload(info,manifest,job_id):
     host["AutoRemove"]=False
     host["Binds"]=[]
     for m in info.get("Mounts",[]):
-        source,target=m["Source"],m["Destination"]
-        if ":" in source or ":" in target:
+        source,target=(m.get("Name") if m.get("Type")=="volume" else m["Source"]),m["Destination"]
+        if not source or ":" in source or ":" in target:
             raise AppError("Unsupported colon in bind path",409)
         mode=m.get("Mode") or ("rw" if m.get("RW",True) else "ro")
         host["Binds"].append(source+":"+target+":"+mode)
     result["HostConfig"]=host
     return result
+
+
+def validate_restore_volume(client,name,source):
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}",name):
+        raise AppError("Invalid named volume",409)
+    volume=client.inspect_volume(name)
+    if not volume:
+        raise AppError("Named volume "+name+" is missing; create an empty local volume first",409)
+    if volume.get("Driver")!="local" or volume.get("Options") or volume.get("Mountpoint")!=source:
+        raise AppError("Named volume "+name+" has a different or unsupported storage location",409)
+    local=host_to_local(source)
+    if not local.is_dir() or local.is_symlink() or os.path.ismount(local):
+        raise AppError("Named volume mountpoint is not an ordinary directory",409)
+    assert_no_nested_mounts(local)
+    return local
 
 
 def restore_plan(payload):
@@ -3972,27 +3988,31 @@ def restore_plan(payload):
         raise AppError("Cannot restore the agent",409)
     if info.get("Image") != manifest.get("image_id"):
         raise AppError("Current image differs from backup image; use the original image before restoring",409)
-    if (info.get("Config") or {}).get("Labels",{}).get("com.docker.compose.project") or str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:"):
+    if ((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project") or str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:"):
         raise AppError("Dependency-managed containers are not supported",409)
-    current = {(m.get("Source"),m.get("Destination"),m.get("Type")) for m in info.get("Mounts",[])}
+    current = {(m.get("Source"),m.get("Destination"),m.get("Type"),m.get("Name") if m.get("Type")=="volume" else None) for m in info.get("Mounts",[])}
     items=[]
     seen=set()
     for m in manifest["mounts"]:
         source=m["source"]
-        if m["type"]!="bind" or (source,m["target"],"bind") not in current:
-            raise AppError("Only unchanged bind mounts are supported by this restore beta",409)
+        kind=m["type"]
+        volume=m.get("volume") if kind=="volume" else None
+        if kind not in {"bind","volume"} or (source,m["target"],kind,volume) not in current:
+            raise AppError("Archived mount configuration differs from target",409)
+        if kind=="volume":
+            validate_restore_volume(client,volume,source)
         if source in seen:
             continue
         seen.add(source)
         local=host_to_local(source)
-        if (local.exists() and not local.is_dir()) or (not local.exists() and not recreate) or local.is_symlink() or os.path.ismount(local):
+        if (local.exists() and not local.is_dir()) or (not local.exists() and (not recreate or kind=="volume")) or local.is_symlink() or os.path.ismount(local):
             raise AppError("Restore requires an existing ordinary directory: "+source,409)
         assert_no_nested_mounts(local)
         if paths_overlap(local,folder) or any(paths_overlap(local,host_to_local(x["source"])) for x in items):
             raise AppError("Overlapping restore storage",409)
-        items.append({"source":source,"archive":m["archive"],"existed":local.exists()})
+        items.append({"source":source,"archive":m["archive"],"existed":local.exists(),"volume":volume})
     if not items:
-        raise AppError("No restorable bind mounts",409)
+        raise AppError("No restorable storage mounts",409)
     for other in client.containers():
         if other["Id"]==cid:
             continue
@@ -4049,6 +4069,13 @@ def restore_runtime(job):
         raise AppError("Restored container did not become healthy",500)
 
 
+def sync_restore_volume(source,target):
+    if not source.is_dir() or source.is_symlink() or not target.is_dir() or target.is_symlink():
+        raise AppError("Unsafe named volume restore path",409)
+    assert_no_nested_mounts(target)
+    subprocess.run(["rsync","-aHAX","--numeric-ids","--delete","--fsync","--",str(source)+"/",str(target)+"/"],check=True,timeout=TRANSFER_TIMEOUT)
+
+
 def rollback_restore_job(job):
     client=DockerClient()
     if job.get("recreate") and job.get("create_pending"):
@@ -4074,6 +4101,13 @@ def rollback_restore_job(job):
         local=host_to_local(item["source"])
         original=local.parent/item["original"]
         stage=local.parent/item["stage"]
+        if item.get("volume"):
+            if item.get("volume_snapshot_ready"):
+                validate_restore_volume(client,item["volume"],item["source"])
+                if not original.is_dir() or original.is_symlink():
+                    raise AppError("Named volume recovery snapshot missing",409)
+                sync_restore_volume(original,local)
+            continue
         if original.exists():
             if original.is_symlink() or local.is_symlink():
                 raise AppError("Unsafe rollback path",409)
@@ -4116,6 +4150,8 @@ def restore_worker(job,payload):
         backup_save(job)
         for i,item in enumerate(items):
             local=host_to_local(item["source"])
+            if item.get("volume"):
+                validate_restore_volume(client,item["volume"],item["source"])
             token=job["id"]+"-"+str(i)
             stage=local.parent/(".vfe-restore-stage-"+token)
             original=local.parent/(".vfe-restore-original-"+token)
@@ -4123,7 +4159,7 @@ def restore_worker(job,payload):
                 raise AppError("Restore staging collision",409)
             local.parent.mkdir(parents=True,exist_ok=True)
             stage.mkdir(mode=0o700)
-            job["restore_entries"].append({"source":item["source"],"stage":stage.name,"original":original.name,"index":str(i),"existed":item["existed"],"installing":False})
+            job["restore_entries"].append({"source":item["source"],"stage":stage.name,"original":original.name,"index":str(i),"existed":item["existed"],"installing":False,"volume":item.get("volume")})
             backup_save(job)
             archive=folder
             for part in Path(item["archive"]).parts:
@@ -4145,13 +4181,25 @@ def restore_worker(job,payload):
         for entry in job["restore_entries"]:
             local=host_to_local(entry["source"])
             assert_no_nested_mounts(local)
+            if entry.get("volume"):
+                validate_restore_volume(client,entry["volume"],entry["source"])
+                for user in volume_container_users(entry["volume"]):
+                    if user["id"]!=cid:
+                        raise AppError("Named volume is used by another container: "+user["name"],409)
             if local.exists()!=entry["existed"]:
                 raise AppError("Restore path changed during staging",409)
             entry["installing"]=True
             backup_save(job)
-            if local.exists():
-                local.rename(local.parent/entry["original"])
-            (local.parent/entry["stage"]/local.name).rename(local)
+            if entry.get("volume"):
+                original=local.parent/entry["original"]
+                copy_snapshot(local,original)
+                entry["volume_snapshot_ready"]=True
+                backup_save(job)
+                sync_restore_volume(local.parent/entry["stage"]/local.name,local)
+            else:
+                if local.exists():
+                    local.rename(local.parent/entry["original"])
+                (local.parent/entry["stage"]/local.name).rename(local)
         if recreate:
             job["phase"]="recreating"
             job["create_pending"]=True

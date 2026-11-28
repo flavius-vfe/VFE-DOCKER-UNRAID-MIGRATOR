@@ -78,3 +78,18 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(result["HostConfig"]["RestartPolicy"]["Name"],"no")
         self.assertIn("/var/run/docker.sock:/var/run/docker.sock:rw",result["HostConfig"]["Binds"])
         self.assertEqual(result["Labels"]["vfe.restore.job"],"job")
+
+    def test_named_volume_restore_payload_uses_volume_name(self):
+        image="sha256:"+"a"*64
+        info={"Config":{},"HostConfig":{"NetworkMode":"bridge"},"Mounts":[{"Source":"/var/lib/docker/volumes/demo/_data","Destination":"/data","Type":"volume","Name":"demo","RW":True}]}
+        result=m.recreate_payload(info,{"image_id":image},"job")
+        self.assertEqual(result["HostConfig"]["Binds"],["demo:/data:rw"])
+    def test_volume_restore_rejects_nonlocal_or_changed_mountpoint(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_volume.return_value={"Driver":"nfs","Mountpoint":"/var/lib/docker/volumes/demo/_data"}
+        with self.assertRaises(m.AppError):
+            m.validate_restore_volume(client,"demo","/var/lib/docker/volumes/demo/_data")
+        client.inspect_volume.return_value={"Driver":"local","Mountpoint":"/different"}
+        with self.assertRaises(m.AppError):
+            m.validate_restore_volume(client,"demo","/var/lib/docker/volumes/demo/_data")

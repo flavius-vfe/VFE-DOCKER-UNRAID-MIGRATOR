@@ -88,3 +88,7 @@ Local daily, weekly and monthly UTC schedules are persisted in appdata. New prof
 ### Missing container recovery preview
 
 Local restore can recreate a missing standalone container with standard networking, ordinary bind directories, archived configuration and exact image identity. It reuses an installed image, loads an archived image, or pulls the configured registry reference only if the exact image ID is recovered. Explicit approval is required to reconnect a Docker socket. Existing templates are retained, missing templates restored from verified XML where present. Named volumes, custom networks, Compose, VPN dependencies and remote restore are still excluded. Test with disposable workloads only.
+
+### Named-volume restore preview
+
+Local restore supports existing standard Docker named volumes with the original volume name and mountpoint. A missing volume must be created manually first. Non-local/custom-driver, shared, changed or mounted volume storage is rejected. The original volume data is copied to a recovery snapshot before rsync replacement; the Docker volume directory itself is preserved. Container recreation uses the volume name instead of converting it into a host bind. Live recovery testing is still required.
