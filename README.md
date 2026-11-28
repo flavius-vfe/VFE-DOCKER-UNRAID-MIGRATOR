@@ -132,3 +132,7 @@ On a caught group restoration failure, the agent removes only stopped containers
 ### Existing cross-server container recovery
 
 A same-name existing standalone destination container can now receive backup data if its image ID and archived mount mappings match. Explicit confirmation binds approval to the destination container ID. Existing configuration is retained, original appdata preserved, and destination left stopped with restart disabled. Failure attempts restoration of prior data and runtime. Destructive replacement, alternate-name recovery and different-image replacement are not enabled for existing containers. Disable Unraid autostart and fence source before starting.
+
+### Alternate-name recovery preview
+
+Restore as new creates a stopped standalone bridge-network container with a user-selected unused name and separate unused bind directories suffixed with -restore-<name>. Published ports are deliberately removed, not automatically reassigned; configure unique ports before startup. Original container and data are untouched. No XML template is generated for the alternate name. Named volumes, host/custom networking, Compose and group recovery are excluded. Live testing required.

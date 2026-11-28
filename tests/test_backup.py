@@ -256,3 +256,14 @@ class BackupTests(unittest.TestCase):
         payload["existing_storage_policy"]="delete"
         with self.assertRaises(m.AppError):
             m.require_restore_storage_approval(payload,info,items)
+
+    def test_alternate_restore_uses_distinct_bind_paths(self):
+        info={"HostConfig":{"NetworkMode":"bridge"}}
+        manifest={"container_name":"demo","mounts":[{"source":"/mnt/user/appdata/demo","type":"bind"}]}
+        with patch.object(m,"host_to_local",side_effect=lambda x:Path(x)):
+            result=m.alternate_restore_config(info,manifest,"demo-copy")
+            self.assertEqual(result["/mnt/user/appdata/demo"],"/mnt/user/appdata/demo-restore-demo-copy")
+            with self.assertRaises(m.AppError):
+                m.alternate_restore_config(info,manifest,"demo")
+            with self.assertRaises(m.AppError):
+                m.alternate_restore_config({"HostConfig":{"NetworkMode":"host"}},manifest,"demo-copy")
