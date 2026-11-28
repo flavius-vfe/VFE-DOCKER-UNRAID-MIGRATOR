@@ -40,8 +40,8 @@ from pathlib import Path
 from typing import Any
 from xml.dom import minidom
 
-APP_NAME = "VFE Docker Unraid Migrator"
-APP_VERSION = "0.0.3"
+APP_NAME = "VFE Docker Backup & Migration Manager"
+APP_VERSION = "0.0.4"
 # The CI-built beta image sets this environment variable; stable defaults are unchanged.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 8
@@ -897,7 +897,7 @@ def host_to_local(path: str) -> Path:
     parts = Path(normalized).parts
     if len(parts) <= 3 and len(parts) > 1 and parts[1] == "mnt":
         raise AppError("Refusing to migrate a whole Unraid disk or storage root", 409)
-    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta", "vfe-docker-unraid-migrator-v003-beta"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
+    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta", "vfe-docker-unraid-migrator-v003-beta", "vfe-docker-unraid-manager"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
         raise AppError("Refusing to migrate protected agent data", 409)
     if len(parts) == 4 and parts[1] == "mnt" and parts[-1] == "appdata":
         raise AppError("Refusing to migrate the entire appdata share", 409)
@@ -2846,7 +2846,7 @@ def migration_worker(job_id: str) -> None:
         destination_call(plan, "/peer/job/reserve", {"job_id": job_id})
         job_log(job_id, "Reading source container configuration")
         source_inspect = client.inspect_container(source_id)
-        if is_self_container(str(source_inspect.get("Id") or source_id)):
+        if is_self_container(str(source_inspect.get("Id") or source_id)) or agent_inspect(source_inspect):
             raise AppError("The migration agent cannot migrate itself", 409)
         source_mounts = {str(m.get("Destination")): m for m in source_inspect.get("Mounts") or []}
         for mapping in plan.get("mounts") or []:
@@ -3088,7 +3088,7 @@ def start_local_migration(plan: dict[str, Any]) -> dict[str, Any]:
     if int(destination_status.get("migration_protocol_version") or 0) != MIGRATION_PROTOCOL_VERSION:
         raise AppError(
             "The destination migration agent is not compatible with this release. "
-            "Install the same updated beta on both Unraid servers before starting another job.",
+            "Install the same updated edition on both Unraid servers before starting another job.",
             409,
         )
     if plan.get("image_mode", "pull_source") not in {
@@ -3231,7 +3231,7 @@ def paths_overlap(a: Path, b: Path) -> bool:
 
 def inspect_destination_storage(plan, client, existing):
     existing_id = str((existing or {}).get("Id") or "") if plan.get("destination_name_policy") == "replace" and plan.get("destination_name_replace_confirmed") else ""
-    if existing_id and is_self_container(existing_id):
+    if existing_id and (is_self_container(existing_id) or agent_inspect(client.inspect_container(existing_id))):
         raise AppError("Cannot replace the migration agent", 409)
     paths = []
     entries = []

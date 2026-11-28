@@ -8,7 +8,7 @@ permissions:
   contents: write
   packages: write
 concurrency:
-  group: manager-release-0.0.3
+  group: manager-release-0.0.4
   cancel-in-progress: false
 jobs:
   publish:
@@ -23,15 +23,15 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^APP_VERSION = "\([^"]*\)"$/\1/p' app.py)"
-          [[ "$version" == "0.0.3" ]]
-          if git ls-remote --exit-code --tags origin refs/tags/v0.0.3; then
+          [[ "$version" == "0.0.4" ]]
+          if git ls-remote --exit-code --tags origin refs/tags/v0.0.4; then
             echo 'Release tag already exists; refusing overwrite' >&2; exit 1
           else
             result=$?; test "$result" -eq 2
           fi
           grep -Fx "ARG APP_VERSION=$version" Dockerfile
-          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-migrator-v003-beta.xml
-          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-migrator-v003-beta.xml</TemplateURL>" templates/my-vfe-docker-unraid-migrator-v003-beta.xml
+          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-manager.xml
+          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-manager.xml</TemplateURL>" templates/my-vfe-docker-unraid-manager.xml
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build release image
         env:
@@ -78,11 +78,15 @@ jobs:
           grep -Ei "manifest unknown|no such manifest|MANIFEST_UNKNOWN" manifest-error.txt || exit 1
           stable="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2"
           docker manifest inspect "$stable" > /tmp/migration-before.json
+          previous="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3"
+          docker manifest inspect "$previous" > /tmp/manager-before.json
           docker push "$image"
           docker manifest inspect "$image" >/dev/null
           docker manifest inspect "$stable" > /tmp/migration-after.json
           cmp /tmp/migration-before.json /tmp/migration-after.json
+          docker manifest inspect "$previous" > /tmp/manager-after.json
+          cmp /tmp/manager-before.json /tmp/manager-after.json
       - name: Create independent stable GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create v0.0.3 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "VFE Docker Backup & Migration Manager 0.0.3 — Stable" --notes-file RELEASE-MANAGER.md --latest=false
+        run: gh release create v0.0.4 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "VFE Docker Backup & Migration Manager 0.0.4 — Stable" --notes-file RELEASE-MANAGER.md --latest=false

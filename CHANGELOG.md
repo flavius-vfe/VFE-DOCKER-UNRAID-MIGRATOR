@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.4 — Manager naming maintenance
+
+Clean stable container/template/appdata naming; old and new paths protected; updated WebUI branding, documentation and release checks. Existing 0.0.2 and 0.0.3 images remain immutable. No automatic state relocation.
+
 ## 0.0.2 — Safety and stability
 
 - Single-file GitHub installation via `templates/my-vfe-docker-unraid-migrator.xml`; prebuilt public GHCR image pulled automatically by Unraid.

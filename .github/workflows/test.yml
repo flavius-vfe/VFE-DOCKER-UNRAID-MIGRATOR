@@ -27,14 +27,14 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
-          p = Path('templates/my-vfe-docker-unraid-migrator-v003-beta.xml')
+          p = Path('templates/my-vfe-docker-unraid-manager.xml')
           root = ET.parse(p).getroot()
           cfg = {x.get('Target'): x for x in root.findall('Config')}
           assert p.name == 'my-' + root.findtext('Name') + '.xml'
-          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3'
+          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.4'
           assert cfg['WEB_PORT'].text == '8230'
           assert cfg['RSYNC_PORT'].text == '8231'
-          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-migrator-v003-beta'
+          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-manager'
           assert not cfg['APP_PASSWORD'].text
           PY
       - name: Build test image

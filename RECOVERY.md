@@ -1,4 +1,4 @@
-# Migration safety and recovery — 0.0.2
+# Migration safety and recovery — Manager Edition
 
 ## Before starting
 
@@ -32,3 +32,5 @@ The existing Roll back button stops and fences the migrated container before res
 ## Test before production
 
 Validate on disposable containers across two Unraid hosts. Test a failed image pull, full destination backup filesystem, rsync disconnect, unhealthy destination, concurrent requests, peer loss during create/commit, process interruption, file mounts, named volumes and manual rollback. Verify both Docker and Unraid autostart behavior after host reboot. The built-in health check is Docker-based, not an application-specific end-to-end probe.
+
+For renaming or upgrading the agent itself, see [installation and naming transition](INSTALL-UNRAID.md). Do not rename agent appdata while jobs or recovery records are active.

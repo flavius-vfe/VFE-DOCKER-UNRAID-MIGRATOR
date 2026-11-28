@@ -841,8 +841,8 @@ async function loadSettings() {
     const settings = payload.settings;
     $("serverName").value = settings.server_name || "";
     $("lanIp").value = settings.lan_ip || "";
-    $("webPort").value = settings.web_port || 8210;
-    $("rsyncPort").value = settings.rsync_port || 8211;
+    $("webPort").value = settings.web_port || 8230;
+    $("rsyncPort").value = settings.rsync_port || 8231;
   } catch (error) { flash(error.message, "bad"); }
 }
 
