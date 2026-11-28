@@ -4144,6 +4144,14 @@ def existing_copy_spec(spec):
     return spec
 
 
+def validate_independent_copy(manifest,group):
+    if group.get("group_id")!=manifest["group_id"] or [x.get("id") for x in group.get("versions",[])].count(manifest["backup_id"])!=1:
+        raise AppError("Backup group identity mismatch",409)
+    cid=manifest.get("container_id")
+    if not cid or manifest.get("network_provider") or any(cid in (edge.get("container_id"),edge.get("provider_id")) for edge in group.get("network_dependencies",[])):
+        raise AppError("Selected container requires dependency group transfer; not supported yet",409)
+
+
 def select_existing_copy(payload):
     versions=backup_catalog(str(payload.get("root") or ""))
     matches=[v for v in versions if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
@@ -4156,8 +4164,11 @@ def select_existing_copy(payload):
     if not group.is_file():
         raise AppError("Complete backup group metadata required",409)
     g=json.loads(group.read_text())
-    if g.get("group_id")!=m["group_id"] or [x.get("id") for x in g.get("versions",[])]!=[m["backup_id"]] or m.get("network_provider") or g.get("network_dependencies"):
-        raise AppError("Transfer of multi-container backup groups is not supported yet",409)
+    validate_independent_copy(m,g)
+
+    inspect=json.loads(safe_backup_child(folder,"container.json").read_text())
+    if str((inspect.get("HostConfig") or {}).get("NetworkMode","")).startswith("container:") or ((inspect.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"):
+        raise AppError("Dependency-managed backup requires group transfer",409)
     spec=existing_copy_spec({"origin_id":m["server_id"],"origin_name":m["server_name"],"group_id":m["group_id"],"id":m["backup_id"],"container_name":m["container_name"],"stamp":folder.name,"manifest_sha256":backup_digest(folder/"manifest.json")})
     assert_no_nested_mounts(folder)
     return folder,spec
@@ -4174,17 +4185,29 @@ def existing_copy_worker(job,payload):
         discovery=check_remote_restore_destination(payload)
         if discovery["status"]!="missing":
             raise AppError("Destination already contains a matching or conflicting backup",409)
+        backup_progress(job,"remote_preflight","Checking destination storage")
         pre=signed_peer_json(peer_id,"/peer/backup/preflight","POST",{"root":payload["remote_root"]},timeout=60)
         size=sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
         if pre["free_bytes"]<size:
             raise AppError("Insufficient remote backup storage",409)
-        backup_progress(job,"remote_transfer","Transferring existing backup")
+        job["transfer_total_bytes"]=size
+        job["transfer_bytes"]=0
+        backup_progress(job,"remote_reserve","Reserving destination storage")
         reserved=True
         receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_root"],"existing_copy":spec},timeout=60)
+        started=time.monotonic()
+        backup_progress(job,"remote_transfer","Transferring existing backup",0,100)
         def progress(n,p):
+            job["transfer_bytes"]=n
+            elapsed=max(time.monotonic()-started,0.001)
+            job["transfer_bytes_per_second"]=round(n/elapsed)
+            job["transfer_eta_seconds"]=round(max(0,size-n)/job["transfer_bytes_per_second"]) if job["transfer_bytes_per_second"] else None
             backup_progress(job,"remote_transfer","Transferred "+str(n)+" bytes",min(100,max(0,p)),100)
         # Send the version contents into a dedicated receiver component directory.
         run_rsync_local_path(folder,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False,progress_callback=progress)
+        job["transfer_bytes"]=size
+        job.pop("transfer_eta_seconds",None)
+        job.pop("transfer_bytes_per_second",None)
         backup_progress(job,"remote_verify","Verifying destination archive")
         result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":spec["stamp"],"versions":[{"id":spec["id"],"container_name":spec["container_name"],"manifest_sha256":spec["manifest_sha256"]}]},timeout=TRANSFER_TIMEOUT)
         if result.get("status")!="completed":
@@ -4215,8 +4238,11 @@ def start_existing_copy(payload):
         if peer_id==load_state()["server_id"]:
             raise AppError("Select a remote server",400)
         get_peer(peer_id)
-        _,spec=select_existing_copy(payload)
-        job={"id":str(uuid.uuid4()),"type":"backup_copy","created_at":utc_now(),"status":"queued","phase":"queued","container_names":[spec["container_name"]],"runtime":[],"versions":[]}
+        matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+        if len(matches)!=1:
+            raise AppError("Select one existing backup version",404)
+        spec=matches[0]
+        job={"id":str(uuid.uuid4()),"type":"backup_copy","created_at":utc_now(),"status":"queued","phase":"queued","container_names":[spec["container_name"]],"runtime":[],"versions":[],"copy_backup_id":payload["id"],"copy_destination_id":peer_id,"copy_remote_root":payload.get("remote_root")}
         backup_save(job)
         threading.Thread(target=existing_copy_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job

@@ -1422,18 +1422,25 @@ async function openRestoreOptions(id){
       send.onclick=async()=>{
         if(transferring||rev!==revision||session!==restoreManagerSession||!consent.checked)return;
         transferring=true;lock(true);send.disabled=true;
+        status.replaceChildren();
+        const live=el("p","Submitting transfer request…",status);
+        const bar=el("progress",null,status);bar.style.width="100%";bar.max=100;
+        const metrics=el("p","Waiting for transfer statistics",status);
+        const details=el("details",null,status);el("summary","Transfer log",details);const logs=el("pre","",details);
         try{
           const job=await request("remote-copy",{...base,destination_server_id:dest,remote_root:path,remote_confirmed:true});
           trackedBackupId=job.id;backupSeenActive.add(job.id);
-          const live=el("p","Transfer queued",status);
+          live.textContent="Transfer queued";
           async function poll(){
             if(session!==restoreManagerSession)return;
             try{
               const response=await api("/api/backups");const item=(response.jobs||[]).find(x=>x.id===job.id);
-              if(item){live.textContent=item.status+" · "+(item.detail||item.phase)+(item.units_total?" · "+item.units_done+"/"+item.units_total:"");
+              if(item){live.textContent=item.status+" · "+(item.detail||item.phase);
+                if(item.phase==="remote_transfer"&&item.units_total===100){bar.value=item.units_done||0;metrics.textContent=(item.units_done||0)+"% · "+formatBytes(item.transfer_bytes||0)+" / "+formatBytes(item.transfer_total_bytes||0)+(item.transfer_bytes_per_second?" · "+formatBytes(item.transfer_bytes_per_second)+"/s (average)":"")+(Number.isFinite(item.transfer_eta_seconds)?" · ~"+item.transfer_eta_seconds+"s remaining":"");}else{bar.removeAttribute("value");metrics.textContent=item.phase==="remote_verify"?"Transfer finished; verifying checksums":"Phase: "+item.phase;}
+                logs.textContent=(item.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");
                 if(backupTerminal(item)){transferring=false;lock(false);
                   if(item.status==="completed"&&item.remote_status==="completed"){status.textContent="Transfer complete; rechecking archive…";await prepare(rev);}
-                  else{el("p","Transfer not confirmed. Check operation history before retrying.",status);}
+                  else{bar.hidden=true;el("p","Transfer "+item.status+": "+(item.error||item.remote_status||"Unknown result")+". Original backup retained. Check operation history before retrying.",status);const retry=el("button","Check destination again",status);retry.className="secondary";retry.onclick=changed;}
                   return;
                 }
               }
@@ -1441,7 +1448,7 @@ async function openRestoreOptions(id){
             setTimeout(poll,2000);
           }
           poll();
-        }catch(e){transferring=false;lock(false);el("p","Transfer request not confirmed: "+e.message+". Check operation history before retrying.",status);}
+        }catch(e){transferring=false;lock(false);bar.hidden=true;live.textContent="Transfer request not confirmed";el("p",e.message+". Check operation history before retrying.",status);const retry=el("button","Check destination again",status);retry.className="secondary";retry.onclick=changed;}
       };
     }catch(e){if(session===restoreManagerSession&&rev===revision)status.textContent=e.message;}
   }

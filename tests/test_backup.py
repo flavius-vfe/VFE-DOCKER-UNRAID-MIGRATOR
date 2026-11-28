@@ -524,3 +524,11 @@ class BackupTests(unittest.TestCase):
             start.assert_not_called()
             with self.assertRaises(m.AppError):
                 m.remote_restore_start({**payload,"configuration":{"changed":True}},"peer-a")
+
+    def test_independent_copy_from_group(self):
+        manifest={"group_id":"g","backup_id":"a","container_id":"c"}
+        group={"group_id":"g","versions":[{"id":"a"},{"id":"b"}],"network_dependencies":[]}
+        m.validate_independent_copy(manifest,group)
+        group["network_dependencies"]=[{"container_id":"other","provider_id":"c"}]
+        with self.assertRaises(m.AppError):
+            m.validate_independent_copy(manifest,group)
