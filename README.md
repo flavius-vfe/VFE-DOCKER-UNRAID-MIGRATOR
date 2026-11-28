@@ -230,3 +230,7 @@ A verified archive may be restored even if its original server is offline, remov
 ### Development scope
 
 Persistent centralized operation history, complete multi-container backup transfer, remote group restoration, and notifications/operation hooks are excluded from the planned development scope. Existing local operation records and local group functionality remain unchanged. Standalone remote recovery and independent archive transfers remain supported. No HTTPS requirement is introduced.
+
+### Limited Docker Compose compatibility
+
+Stopped single-container Compose projects without declared service dependencies or shared container network namespaces can now be backed up using the ordinary archive engine. Suspend external orchestration first. Data-only recovery requires an already deployed, stopped service with matching Compose project, service, configuration hash, exact image and supported storage mappings. Use the destination WebUI for restore; centralized remote execution and archive-copy support for Compose remain excluded. The manager never generates Compose YAML, reads project files, restores `.env` files separately, or recreates Compose-managed containers; keep original Compose definitions and environment files separately. Multi-service projects and group restoration are outside this implementation. Existing standalone workflows and HTTP/rsync remain unchanged. Live testing required.

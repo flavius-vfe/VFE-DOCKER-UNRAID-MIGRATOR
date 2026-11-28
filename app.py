@@ -3469,6 +3469,31 @@ def backup_dependency_order(inventory, selected):
     return ordered,{cid:edges[cid] for cid in selected if cid in edges}
 
 
+def compose_identity(info):
+    labels=(info.get("Config") or {}).get("Labels") or {}
+    project=labels.get("com.docker.compose.project")
+    if not project:
+        return None
+    service=labels.get("com.docker.compose.service")
+    config_hash=labels.get("com.docker.compose.config-hash")
+    if not service or not config_hash or labels.get("com.docker.compose.oneoff","false").lower()!="false" or labels.get("com.docker.compose.depends_on"):
+        raise AppError("Compose service identity or dependencies are unsupported",409)
+    return (project,service,config_hash)
+
+
+def validate_single_compose_service(info,inventory):
+    identity=compose_identity(info)
+    if identity:
+        peers=[x for x in inventory if (((x.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))==identity[0]]
+        if len(peers)!=1 or peers[0].get("Id")!=info.get("Id"):
+            raise AppError("Only single-container Compose projects are supported",409)
+        if (info.get("State") or {}).get("Running"):
+            raise AppError("Stop the Compose service and suspend external orchestration before backup or restore",409)
+        if str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:"):
+            raise AppError("Compose shared network namespace is unsupported",409)
+    return identity
+
+
 def backup_plan(payload):
     client = DockerClient()
     ids = payload.get("container_ids")
@@ -3506,7 +3531,7 @@ def backup_plan(payload):
         mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
         labels = (info.get("Config") or {}).get("Labels") or {}
         if labels.get("com.docker.compose.project"):
-            raise AppError("Compose dependency groups are not supported by this backup beta", 409)
+            validate_single_compose_service(info,list(inventory.values()))
         host=info.get("HostConfig") or {}
         if host.get("AutoRemove") or host.get("Links") or host.get("VolumesFrom"):
             raise AppError("Unsupported automatic removal or legacy container dependency",409)
@@ -3718,8 +3743,9 @@ def restore_options_response(payload):
     group_count=sum(x["group_id"]==v["group_id"] and x["server_id"]==v["server_id"] for x in backup_catalog(payload["root"]))
     host=info.get("HostConfig") or {}
     mode=host.get("NetworkMode","bridge")
-    dependent=mode.startswith("container:") or bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
-    return {"destination":public_server_info(),"existing":bool(existing),"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent}
+    compose=bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
+    dependent=mode.startswith("container:") or compose
+    return {"destination":public_server_info(),"existing":bool(existing),"compose":compose,"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent}
 
 
 def restore_group_plan_response(payload):
@@ -5025,7 +5051,16 @@ def restore_plan(payload, group_provider=False):
     cid = existing["Id"] if existing else ""
     recreate = not existing or replace
     old=client.inspect_container(cid) if existing else None
-    info = json.loads(safe_backup_child(folder,"container.json").read_text()) if recreate else old
+    archived_info=json.loads(safe_backup_child(folder,"container.json").read_text())
+    archived_compose=compose_identity(archived_info)
+    current_compose=compose_identity(old) if old else None
+    if archived_compose or current_compose:
+        if recreate or group_provider or alternate or not archived_compose or archived_compose!=current_compose:
+            raise AppError("Compose recovery requires an existing matching project, service and configuration hash; deploy and stop it using Compose first",409)
+        validate_single_compose_service(old,[client.inspect_container(c["Id"]) for c in client.containers()])
+        if payload.get("configuration_edits") or payload.get("adapt_host_metadata") or payload.get("restore_template_socket"):
+            raise AppError("Compose recovery is data-only; edit configuration using Compose",409)
+    info = archived_info if recreate else old
     if replace:
         host=old.get("HostConfig") or {}
         if is_self_container(cid) or agent_inspect(old) or host.get("AutoRemove") or host.get("NetworkMode","bridge") not in {"bridge","default"} or ((old.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"):
@@ -5075,7 +5110,7 @@ def restore_plan(payload, group_provider=False):
         raise AppError("Cannot restore the agent",409)
     if info.get("Image") != manifest.get("image_id"):
         raise AppError("Current image differs from backup image; use the original image before restoring",409)
-    if ((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project") or (str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:") and not group_provider):
+    if str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:") and not group_provider:
         raise AppError("Dependency-managed containers require group recovery",409)
     current = {(m.get("Source"),m.get("Destination"),m.get("Type"),m.get("Name") if m.get("Type")=="volume" else None) for m in info.get("Mounts",[])}
     items=[]

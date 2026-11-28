@@ -541,3 +541,17 @@ class BackupTests(unittest.TestCase):
             with self.assertRaisesRegex(m.AppError,"Reached destination inventory"):
                 m.restore_plan({"root":"/mnt/user/backups","id":"backup","path":version["path"]})
             peer.assert_not_called()
+
+    def test_single_compose_service_guard(self):
+        info={"Id":"a","Config":{"Labels":{"com.docker.compose.project":"demo","com.docker.compose.service":"web","com.docker.compose.config-hash":"hash"}},"State":{"Running":False}}
+        self.assertEqual(m.validate_single_compose_service(info,[info]),("demo","web","hash"))
+        with self.assertRaises(m.AppError):
+            m.validate_single_compose_service(info,[info,{**info,"Id":"b"}])
+        with self.assertRaises(m.AppError):
+            m.validate_single_compose_service({**info,"State":{"Running":True}},[info])
+        dependent={"Config":{"Labels":{**info["Config"]["Labels"],"com.docker.compose.depends_on":"db:service_started:false"}}}
+        with self.assertRaises(m.AppError):
+            m.compose_identity(dependent)
+
+    def test_non_compose_identity_is_none(self):
+        self.assertIsNone(m.compose_identity({"Config":{"Labels":{}}}))

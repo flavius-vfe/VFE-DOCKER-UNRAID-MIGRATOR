@@ -1476,13 +1476,15 @@ async function openRestoreConfiguration(id,remoteTarget=null,frozenBase=null){
     const pick=(parent,label,options)=>{const l=el("label",label,parent);const i=el("select",null,l);for(const [value,name] of options){const a=el("option",name,i);a.value=value;}return i;};
     const section=(title,parent=body,collapsed=false)=>{const d=el("details",null,parent);d.open=!collapsed;el("summary",title,d);return d;};
     const methods=[];
+    if(o.compose&&!remoteTarget&&o.existing)methods.push(["normal","Restore Compose service data — keep configuration"]);
     if(!o.dependent){if(!remoteTarget||!o.existing)methods.push(["normal",o.existing?"Restore existing — keep configuration":"Create and restore"]);methods.push(["new","Restore as new — isolated data"]);if(!remoteTarget&&o.existing&&(o.source_networks||[]).length<=1)methods.push(["replace","Replace — preserve original"],["delete","Delete and replace permanently"]);}
-    if(!remoteTarget&&o.group_count>1)methods.push(["group","Restore group"]);
-    if(!methods.length)throw Error("No supported restoration method for this destination; use the destination WebUI for group recovery.");
+    if(!o.compose&&!remoteTarget&&o.group_count>1)methods.push(["group","Restore group"]);
+    if(!methods.length)throw Error(o.compose?"Deploy the matching Compose service and stop it; restore data from the destination WebUI.":"No supported restoration method for this destination; use the destination WebUI for group recovery.");
     const destinationLabel=el("p","Selected destination: "+o.destination.server_name,body);destinationLabel.className="restore-manager-steps";
     const changeDestination=el("button","Change destination",body);changeDestination.className="secondary";changeDestination.onclick=()=>openRestoreOptions(id);
     if(remoteTarget)el("p","Remote restoration supports new containers and unused storage only. Other methods require the destination WebUI.",body);
     const basic=section("1. Destination and recovery method");
+    if(o.compose)el("p","Compose data-only recovery. Keep the service stopped and suspend external orchestration. Compose files and project configuration are not restored.",basic);
     const method=pick(basic,"Restore method",methods);
     const name=field(basic,"New container name",v.container_name+"-recovered");
     const network=pick(basic,"Destination network",[["","Keep supported archived network"],...(o.networks||[]).map(n=>[n.id,n.name+" ("+n.driver+")"]),["create","Create private bridge"]]);
