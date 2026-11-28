@@ -205,5 +205,28 @@ class SharedMappingTests(unittest.TestCase):
             self.assertEqual(m.registry_image_status("example/app:stable")["status"], "missing")
 
 
+class ImageDiscoveryTests(unittest.TestCase):
+    def test_source_status_reads_actual_container_image(self):
+        image_id = "sha256:" + "a" * 64
+        client = MagicMock()
+        client.inspect_container.return_value = {"Image": image_id, "Config": {"Image": "example/app:latest"}}
+        client.inspect_image.return_value = {"Size": 1234}
+        with patch.object(m, "DockerClient", return_value=client):
+            status = m.source_image_status({"container_id": "example"})
+        self.assertEqual(status["status"], "local")
+        self.assertEqual(status["image_id"], image_id)
+        self.assertEqual(status["size"], 1234)
+
+    def test_matching_destination_and_duplicate_registry_checks(self):
+        image_id = "sha256:" + "b" * 64
+        client = MagicMock()
+        client.inspect_image.side_effect = lambda ref: {"Id": image_id} if ref == image_id else None
+        with patch.object(m, "DockerClient", return_value=client), patch.object(m, "registry_image_status", return_value={"status":"available","reference":"example/app:latest"}) as probe:
+            result = m.image_availability({"source_image":"example/app:latest","source_image_id":image_id,"modes":["pull_configured","pull_latest","pull_source","existing"],"existing_image":image_id})
+        self.assertEqual(result["matching_destination"]["status"], "local")
+        self.assertEqual(result["existing"]["status"], "local")
+        probe.assert_called_once_with("example/app:latest")
+
+
 if __name__ == "__main__":
     unittest.main()

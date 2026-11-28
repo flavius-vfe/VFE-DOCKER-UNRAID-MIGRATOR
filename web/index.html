@@ -136,46 +136,30 @@
             <label>Destination container name<input id="destinationName"></label>
             <div class="image-handling-field">
               <span class="field-title">Image handling</span>
-              <div class="image-mode-grid">
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="pull_configured">
-                  <span><strong>Download configured image</strong><small>Use the repository text configured on the source container. An untagged reference is safely resolved to one <code>:latest</code> target.</small><code id="configuredSourceExample">qmcgaw/gluetun</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="pull_latest">
-                  <span><strong>Advanced: latest tag</strong><small>Remove the current source tag and pull the <code>:latest</code> tag from the same repository.</small><code id="latestSourceExample">qmcgaw/gluetun:latest</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="pull_stable">
-                  <span><strong>Advanced: stable tag</strong><small>Remove the current source tag and pull the <code>:stable</code> tag from the same repository.</small><code id="stableSourceExample">qmcgaw/gluetun:stable</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="pull_source">
-                  <span><strong>Advanced: exact tag or digest</strong><small>Download the explicit tag or digest configured on the source container.</small><code>example/app:2.4.1</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="pull_custom">
-                  <span><strong>Advanced: custom registry image</strong><small>Manually enter one repository tag or digest for the destination.</small><code>example/app:stable</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="existing">
-                  <span><strong>Use image already on destination</strong><small>Do not download or transfer an image. Select one already stored on the destination server.</small><code>sha256:abc123…</code></span>
-                </label>
-                <label class="image-mode-option">
-                  <input type="radio" name="imageMode" value="transfer">
-                  <span><strong>Transfer exact source image</strong><small>Export the image ID used by the source container and send it over the LAN.</small><code>Exact source image ID</code></span>
-                </label>
+              <div class="image-source-summary"><small id="imageSourceServer"></small><strong id="imageSourceReference"></strong><small id="imageSourceDetail">Not checked</small></div>
+              <div class="image-check-heading"><strong>Available migration methods</strong><button type="button" id="checkRegistryImages" class="secondary">Check images</button></div>
+              <div class="image-mode-grid image-primary-grid">
+                <label class="image-mode-option"><input type="radio" name="imageMode" value="transfer"><span><strong>Transfer exact source image</strong><small data-image-status="transfer" class="image-availability muted">Not checked</small><small>Copy the installed image over the LAN. No registry download needed.</small></span></label>
+                <label class="image-mode-option"><input type="radio" name="imageMode" value="pull_configured"><span><strong>Download from registry</strong><small data-image-status="pull_configured" class="image-availability muted">Not checked</small><small>Use the configured image reference. A mutable tag may resolve to a different image.</small><code id="configuredSourceExample"></code></span></label>
+                <label class="image-mode-option"><input type="radio" name="imageMode" value="existing"><span><strong>Use existing destination image</strong><small data-image-status="existing" class="image-availability muted">Not checked</small><small>Reuse an installed image. An identical image ID is preferred.</small></span></label>
               </div>
-              <label id="customImageRow" class="image-reference-row hidden">Custom registry image
-                <input id="customImageReference" placeholder="repository/image:tag">
-                <small>Must include an explicit tag or digest.</small>
-              </label>
               <label id="existingImageRow" class="image-reference-row hidden">Destination image
-                <input id="existingImageReference" list="destinationImageChoices" placeholder="Select or enter repository/image:tag or image ID">
+                <input id="existingImageReference" list="destinationImageChoices" placeholder="Select installed image or image ID">
                 <datalist id="destinationImageChoices"></datalist>
-                <small id="destinationImagesHint">Loading destination images…</small>
+                <small id="destinationImagesHint"></small>
               </label>
-              <button type="button" id="checkRegistryImages" class="secondary">Check registry images</button>
+              <details id="advancedImageOptions" class="image-advanced"><summary>Advanced image options</summary>
+                <div class="image-mode-grid">
+                  <label class="image-mode-option"><input type="radio" name="imageMode" value="pull_latest"><span><strong>Latest tag</strong><small data-image-status="pull_latest" class="image-availability muted">Not checked</small><small>Check the repository latest tag.</small><code id="latestSourceExample"></code></span></label>
+                  <label class="image-mode-option"><input type="radio" name="imageMode" value="pull_stable"><span><strong>Stable tag</strong><small data-image-status="pull_stable" class="image-availability muted">Not checked</small><small>Check the repository stable tag.</small><code id="stableSourceExample"></code></span></label>
+                  <label class="image-mode-option"><input type="radio" name="imageMode" value="pull_source"><span><strong>Exact configured tag or digest</strong><small data-image-status="pull_source" class="image-availability muted">Not checked</small><small>Check the explicit configured reference.</small></span></label>
+                  <label class="image-mode-option"><input type="radio" name="imageMode" value="pull_custom"><span><strong>Custom image</strong><small data-image-status="pull_custom" class="image-availability muted">Not checked</small><small>Check another registry reference.</small></span></label>
+                </div>
+                <label id="customImageRow" class="image-reference-row hidden">Custom registry image
+                  <input id="customImageReference" placeholder="repository/image:tag">
+                  <small>Enter an explicit tag or digest, then check images.</small>
+                </label>
+              </details>
               <small id="registryImageStatus" class="muted"></small>
               <small id="imageModeHint" class="muted image-mode-hint"></small>
             </div>

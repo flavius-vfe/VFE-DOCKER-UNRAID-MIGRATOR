@@ -1285,20 +1285,39 @@ def registry_image_status(reference):
     return {"status": status, "reference": reference}
 
 
+def source_image_status(payload):
+    client = DockerClient()
+    container = client.inspect_container(str(payload["container_id"]))
+    image_id = str(container.get("Image") or "")
+    info = client.inspect_image(image_id) if IMAGE_ID_RE.fullmatch(image_id) else None
+    return {"status": "local" if info else "missing", "reference": str((container.get("Config") or {}).get("Image") or image_id), "image_id": image_id, "size": info.get("Size") if info else None}
+
+
 def image_availability(payload):
     client = DockerClient()
     source = str(payload.get("source_image") or "")
     modes = payload.get("modes") or ["pull_configured", "pull_latest", "pull_stable", "pull_source"]
     result = {}
+    checked = {}
     for mode in modes:
-        if mode not in {"pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom"}:
+        if mode not in {"pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing"}:
             continue
         try:
             reference = destination_image_reference({**payload, "image_mode": mode})
             present = client.inspect_image(reference)
-            result[mode] = {"status": "local", "reference": reference} if present else registry_image_status(reference)
+            if present:
+                result[mode] = {"status": "local", "reference": reference, "image_id": present.get("Id")}
+            elif mode == "existing":
+                result[mode] = {"status": "missing", "reference": reference}
+            else:
+                if reference not in checked:
+                    checked[reference] = registry_image_status(reference)
+                result[mode] = checked[reference]
         except AppError:
             result[mode] = {"status": "invalid", "reference": source}
+    source_id = str(payload.get("source_image_id") or "")
+    match = client.inspect_image(source_id) if IMAGE_ID_RE.fullmatch(source_id) else None
+    result["matching_destination"] = {"status": "local" if match else "missing", "reference": source_id}
     return result
 
 
@@ -3483,11 +3502,14 @@ class Handler(BaseHTTPRequestHandler):
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
             elif path == "/api/image/check":
+                local_id = load_state()["server_id"]
+                source_id = str(payload.get("source_server_id") or "")
                 destination_id = str(payload.get("destination_server_id") or "")
-                if destination_id == load_state()["server_id"]:
-                    self._json(200, image_availability(payload))
-                else:
-                    self._json(200, signed_peer_json(destination_id, "/peer/image/check", "POST", payload, timeout=90))
+                source_status = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
+                request = {**payload, "source_image": source_status["reference"], "source_image_id": source_status["image_id"]}
+                result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
+                result["transfer"] = source_status
+                self._json(200, result)
             elif path == "/api/preflight":
                 destination_id = str(payload.get("destination_server_id") or "")
                 local_id = load_state()["server_id"]
@@ -3583,6 +3605,8 @@ class Handler(BaseHTTPRequestHandler):
             tx["status"] = "committed"
             write_transaction(tx)
             self._json(200, {"ok": True})
+        elif path == "/peer/image/source-check":
+            self._json(200, source_image_status(payload))
         elif path == "/peer/image/check":
             self._json(200, image_availability(payload))
         elif path == "/peer/preflight":

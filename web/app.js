@@ -65,6 +65,7 @@ function selectedImageMode() {
 }
 
 function setImageMode(mode) {
+  if (["pull_latest","pull_stable","pull_source","pull_custom"].includes(mode)) $("advancedImageOptions").open = true;
   const radio = document.querySelector(`input[name="imageMode"][value="${mode}"]`);
   if (radio) radio.checked = true;
   updateImageModeUI();
@@ -92,42 +93,75 @@ function updateImageModeUI() {
   $("imageModeHint").textContent = hints[mode] || "";
 }
 
+let imageCheckSequence = 0;
+let imageCheckResults = {};
+let imageCheckKey = "";
+function imageContextKey() {
+  return JSON.stringify([$("sourceServer").value,$("destinationServer").value,state.analysis?.container?.id,$("customImageReference").value.trim(),$("existingImageReference").value.trim()]);
+}
+function renderImageAvailability(mode, item) {
+  const el = document.querySelector('[data-image-status="'+mode+'"]');
+  if (!el) return;
+  const labels = {local:"Available locally",available:"Registry manifest found",missing:"Not found",authentication:"Authentication required",unreachable:"Registry unreachable or check failed",invalid:"Invalid reference",checking:"Checking…",unknown:"Not checked"};
+  el.textContent = (labels[item?.status] || "Not checked") + (item?.reference && mode !== "transfer" ? " · "+item.reference : "");
+  el.className = "image-availability " + (["local","available"].includes(item?.status)?"good": ["missing","invalid"].includes(item?.status)?"bad":"muted");
+  const radio = document.querySelector('input[name="imageMode"][value="'+mode+'"]');
+  if (radio) radio.disabled = ["missing","invalid","authentication","unreachable","checking","unknown"].includes(item?.status) && !["existing","pull_custom"].includes(mode);
+}
 async function loadDestinationImages(recommend = false) {
-  const destinationId = $("destinationServer").value;
-  if (!destinationId) return;
-  $("destinationImagesHint").textContent = "Loading destination images…";
+  const destination = $("destinationServer").value;
+  const source = state.analysis?.container?.id;
+  if (!destination) return;
   try {
-    const payload = await api(`/api/images?server_id=${encodeURIComponent(destinationId)}`);
+    const payload = await api("/api/images?server_id="+encodeURIComponent(destination));
+    if (destination !== $("destinationServer").value || source !== state.analysis?.container?.id) return;
     state.destinationImages = payload.images || [];
-    $("destinationImageChoices").innerHTML = state.destinationImages.map((item) =>
-      `<option value="${escapeHtml(item.reference)}">${escapeHtml(item.short_id || "")}</option>`
-    ).join("");
-    $("destinationImagesHint").textContent = `${state.destinationImages.length} destination image reference(s) available.`;
-    const match = state.destinationImages.find(item => item.image_id === state.analysis?.container?.image_id);
-    if (match && recommend && selectedImageMode() === "transfer") {
+    $("destinationImageChoices").innerHTML = state.destinationImages.map(item=>'<option value="'+escapeHtml(item.reference)+'">'+escapeHtml(item.short_id || "")+'</option>').join("");
+    $("destinationImagesHint").textContent = state.destinationImages.length+" installed image reference(s).";
+    const match = state.destinationImages.find(item=>item.image_id===state.analysis?.container?.image_id);
+    if (match && recommend && selectedImageMode()==="transfer") {
       $("existingImageReference").value = match.image_id;
       setImageMode("existing");
-      $("destinationImagesHint").textContent = "Identical image found on destination; no transfer required.";
     }
-    if (recommend) checkRegistryImages();
-  } catch (error) {
-    state.destinationImages = [];
-    $("destinationImageChoices").innerHTML = "";
-    $("destinationImagesHint").textContent = `Could not load destination images: ${error.message}`;
+  } catch(error) {
+    $("destinationImagesHint").textContent = "Inventory unavailable: "+error.message;
   }
+  if(recommend) await checkRegistryImages(true);
 }
-
-async function checkRegistryImages() {
-  const source = state.analysis?.container?.image;
-  const destination = $("destinationServer").value;
-  if (!source || !destination) return;
-  const status = $("registryImageStatus");
-  status.textContent = "Checking registry references from destination…";
+async function checkRegistryImages(recommend = false) {
+  const container = state.analysis?.container;
+  if(!container || !$("destinationServer").value) return;
+  const seq=++imageCheckSequence, key=imageContextKey();
+  imageCheckResults={}; imageCheckKey="";
+  const modes=["transfer","pull_configured","pull_latest","pull_stable","pull_source","pull_custom","existing"];
+  modes.forEach(mode=>renderImageAvailability(mode,{status:"checking"}));
+  $("registryImageStatus").textContent="Checking source image, destination inventory and registry manifests…";
+  $("imageSourceServer").textContent="Source container — "+(serverById($("sourceServer").value)?.server_name || "");
+  $("imageSourceReference").textContent=container.image || "";
+  $("imageSourceDetail").textContent="Checking installed source image…";
   try {
-    const result = await api("/api/image/check", {method:"POST",body:JSON.stringify({destination_server_id:destination, source_image:source, custom_image:$("customImageReference").value, modes:["pull_configured","pull_latest","pull_stable","pull_source",...($("customImageReference").value.trim()?["pull_custom"]:[])]})});
-    if (source !== state.analysis?.container?.image || destination !== $("destinationServer").value) return;
-    status.textContent = Object.entries(result).map(([mode, item]) => `${item.reference}: ${item.status}`).filter((v,i,a)=>a.indexOf(v)===i).join(" · ");
-  } catch(error) { status.textContent = "Registry check unavailable: " + error.message; }
+    const result=await api("/api/image/check",{method:"POST",body:JSON.stringify({source_server_id:$("sourceServer").value,destination_server_id:$("destinationServer").value,container_id:container.id,source_image:container.image,custom_image:$("customImageReference").value.trim(),existing_image:$("existingImageReference").value.trim(),modes:modes.filter(m=>m!=="transfer")})});
+    if(seq!==imageCheckSequence || key!==imageContextKey())return;
+    imageCheckResults=result; imageCheckKey=key;
+    modes.forEach(mode=>renderImageAvailability(mode,result[mode]||{status:"invalid"}));
+    const source=result.transfer;
+    $("imageSourceDetail").textContent=source?.status==="local"?"Local image confirmed · Installed size: "+formatBytes(source.size):"Source image unavailable";
+    if(result.matching_destination?.status==="local") {
+      $("destinationImagesHint").textContent="Identical source image ID found on destination. No transfer required.";
+      if(recommend && selectedImageMode()==="transfer"){
+        $("existingImageReference").value=result.matching_destination.reference;
+        setImageMode("existing");
+        imageCheckResults.existing=result.matching_destination;
+        imageCheckKey=imageContextKey();
+        renderImageAvailability("existing",imageCheckResults.existing);
+      }
+    }
+    $("registryImageStatus").textContent="Checks completed. Registry manifests do not guarantee pull permissions or platform compatibility.";
+  }catch(error){
+    if(seq!==imageCheckSequence)return;
+    modes.forEach(mode=>renderImageAvailability(mode,{status:"unknown"}));
+    $("registryImageStatus").textContent="Image checks failed: "+error.message;
+  }
 }
 function formatBytes(value) {
   if (value === null || value === undefined) return "Unknown";
@@ -420,6 +454,8 @@ function populateMapping() {
   setImageMode("transfer");
   $("customImageReference").value = explicitImageVersion ? analysis.container.image : "";
   $("existingImageReference").value = "";
+  $("advancedImageOptions").open = false;
+  imageCheckResults = {}; imageCheckKey = "";
   loadDestinationImages(true);
   $("destinationName").value = analysis.container.name;
   const mode = analysis.network.mode || "bridge";
@@ -499,6 +535,7 @@ function collectPlan() {
   const sourceServer = serverById($("sourceServer").value);
   const destinationServer = serverById($("destinationServer").value);
   const imageMode = selectedImageMode();
+  if (imageCheckKey !== imageContextKey() || !["local","available"].includes(imageCheckResults[imageMode]?.status)) throw new Error("Check images and select a verified available migration method before preflight.");
   const previousSameName = previousPlan?.destination_name === destinationName;
   return {
     source_server_id: $("sourceServer").value,
@@ -894,4 +931,6 @@ $("rollbackButton").onclick = async () => {
 
 initialize();
 
-$("checkRegistryImages").onclick = checkRegistryImages;
+$("checkRegistryImages").onclick = () => checkRegistryImages(false);
+$("customImageReference").addEventListener("change", () => checkRegistryImages(false));
+$("existingImageReference").addEventListener("change", () => checkRegistryImages(false));

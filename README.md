@@ -52,3 +52,5 @@ The development branch CI publishes the beta tag only after syntax checks, tests
 ### Revised beta.1
 
 Update both agents together (protocol 8). The beta tag is intentionally reused for testing; force-update both hosts after CI succeeds. Image checks are advisory for authentication/network failures; identical local images are recommended. Duplicate identical storage mappings share a transfer. Docker sockets are optional and require explicit approval. Storage conflicts are reported before transfer and checked again before backup.
+
+Image discovery: every analyzed container displays its actual installed source image, size, matching destination image and per-method availability. Advanced tags are collapsed by default. Refresh checks before preflight after changing the image reference. Registry manifest checks do not guarantee architecture compatibility or eventual download permission.
