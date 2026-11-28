@@ -3752,10 +3752,10 @@ def check_remote_restore_destination(payload):
     return result
 
 
-def remote_restore_plan_request(payload):
+def remote_restore_plan_request(payload,execute=False):
     if payload.get("remote_confirmed") is not True:
         raise AppError("Confirm trusted LAN configuration review; environment values may be transmitted",400)
-    if payload.get("route") not in {"options","plan","group-plan"}:
+    if payload.get("route") not in ({"start"} if execute else {"options","plan","group-plan"}):
         raise AppError("Remote restoration execution is not enabled",400)
     peer_id=payload.get("destination_server_id")
     if not isinstance(peer_id,str) or peer_id==load_state()["server_id"]:
@@ -3768,19 +3768,17 @@ def remote_restore_plan_request(payload):
     folder=host_to_local(v["path"])
     verify_backup_folder(folder)
     spec={"root":payload.get("remote_root"),"id":v["id"],"origin_id":v["server_id"],"manifest_digest":backup_digest(folder/"manifest.json"),"destination_server_id":peer_id,"route":payload["route"],"configuration":payload.get("configuration",{})}
-    result=signed_peer_json(peer_id,"/peer/restore/plan-preview","POST",spec,timeout=TRANSFER_TIMEOUT)
+    if execute:
+        spec["request_id"]=remote_restore_uuid(payload.get("request_id"))
+    result=signed_peer_json(peer_id,"/peer/restore/start" if execute else "/peer/restore/plan-preview","POST",spec,timeout=TRANSFER_TIMEOUT)
     if result.get("destination",{}).get("server_id")!=peer_id:
         raise AppError("Remote destination identity mismatch",409)
     return result
 
 
-def remote_restore_plan_preview(payload):
+def resolve_remote_restore_config(payload):
     if payload.get("destination_server_id")!=load_state()["server_id"]:
         raise AppError("Wrong restore destination",409)
-    handlers={"options":restore_options_response,"plan":restore_plan_response,"group-plan":restore_group_plan_response}
-    route=payload.get("route")
-    if not isinstance(route,str) or route not in handlers:
-        raise AppError("Remote restoration execution is not enabled",400)
     root=payload.get("root")
     if not isinstance(root,str) or not root.startswith("/mnt/"):
         raise AppError("Select a backup folder under /mnt",400)
@@ -3798,8 +3796,83 @@ def remote_restore_plan_preview(payload):
         raise AppError("Invalid remote configuration",400)
     # Destination chooses the archive path; caller cannot substitute a different backup.
     config={**config,"root":root,"id":v["id"],"path":v["path"]}
-    result=handlers[route](config)
+    return config
+
+
+def remote_restore_plan_preview(payload):
+    handlers={"options":restore_options_response,"plan":restore_plan_response,"group-plan":restore_group_plan_response}
+    route=payload.get("route")
+    if not isinstance(route,str) or route not in handlers:
+        raise AppError("Invalid remote preview route",400)
+    result=handlers[route](resolve_remote_restore_config(payload))
     result["preview_only"]=True
+    return result
+
+
+def remote_restore_uuid(value):
+    try:
+        if not isinstance(value,str) or str(uuid.UUID(value))!=value:
+            raise ValueError()
+    except ValueError:
+        raise AppError("Invalid remote restore request ID",400)
+    return value
+
+
+def remote_restore_status_view(job):
+    # No environment or raw Docker metadata in peer status.
+    fields=("id","status","phase","detail","units_done","units_total","container_name","created_at","updated_at","configuration_reports","recovery_note")
+    return {**{k:job[k] for k in fields if k in job},"destination":public_server_info(),"request_id":job["remote_request_id"]}
+
+
+def remote_restore_find(peer_id,request_id):
+    return next((j for j in backup_records() if j.get("remote_request_id")==request_id and j.get("remote_request_peer")==peer_id),None)
+
+
+def remote_restore_start(payload,peer_id):
+    request_id=remote_restore_uuid(payload.get("request_id"))
+    if payload.get("destination_server_id")!=load_state()["server_id"] or payload.get("route")!="start":
+        raise AppError("Invalid remote restore destination or method",409)
+    digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    with MIGRATION_START_LOCK:
+        previous=remote_restore_find(peer_id,request_id)
+        if previous:
+            if previous.get("remote_request_digest")!=digest:
+                raise AppError("Remote request ID already used for different settings",409)
+            return remote_restore_status_view(previous)
+        config=resolve_remote_restore_config(payload)
+        if config.get("confirmed") is not True or config.get("destination_server_id")!=payload["destination_server_id"] or config.get("cross_server_confirmed") is not True:
+            raise AppError("Explicit destination and source fencing approval required",409)
+        # Initial remote execution is non-destructive recreation only.
+        if config.get("replace_container") or config.get("permanent_replace") or config.get("existing_storage_policy","preserve")!="preserve":
+            raise AppError("Remote replacement and destructive cleanup require destination WebUI",409)
+        _,_,info,items=restore_plan(config)
+        if not info.get("_restore_recreate") or any(x["existed"] for x in items):
+            raise AppError("Remote execution requires a new container and unused storage paths",409)
+        if any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])) and config.get("socket_confirmed") is not True:
+            raise AppError("Confirm Docker socket access",409)
+        if any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[])) and config.get("modules_confirmed") is not True:
+            raise AppError("Confirm kernel modules access",409)
+        job=start_restore(config,{"remote_request_id":request_id,"remote_request_peer":peer_id,"remote_request_digest":digest})
+        return remote_restore_status_view(job)
+
+
+def remote_restore_status(payload,peer_id):
+    request_id=remote_restore_uuid(payload.get("request_id"))
+    if payload.get("destination_server_id")!=load_state()["server_id"]:
+        raise AppError("Wrong restore destination",409)
+    job=remote_restore_find(peer_id,request_id)
+    if not job:
+        return {"status":"not_found","request_id":request_id,"destination":public_server_info()}
+    return remote_restore_status_view(job)
+
+
+def proxy_remote_restore_status(payload):
+    peer_id=payload.get("destination_server_id")
+    get_peer(peer_id)
+    request_id=remote_restore_uuid(payload.get("request_id"))
+    result=signed_peer_json(peer_id,"/peer/restore/status","POST",{"request_id":request_id,"destination_server_id":peer_id},timeout=60)
+    if result.get("destination",{}).get("server_id")!=peer_id or result.get("request_id")!=request_id:
+        raise AppError("Remote status identity mismatch",409)
     return result
 
 
@@ -5322,6 +5395,8 @@ def restore_worker(job,payload):
         backup_progress(job,"preflight","Validating backup and destination")
         confirm_backup_restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
+        if job.get("remote_request_id") and (not info.get("_restore_recreate") or any(x["existed"] for x in items)):
+            raise AppError("Remote destination is no longer unused",409)
         require_restore_comparison(payload,restore_comparison(version,folder,info,items))
         require_restore_storage_approval(payload,info,items)
         recreate=info.get("_restore_recreate",False)
@@ -5367,6 +5442,8 @@ def restore_worker(job,payload):
                 (stage/item["archive_root"]).rename(stage/local.name)
         # Re-run preflight after extraction, before any live storage mutation.
         fresh_version,fresh_folder,fresh_info,fresh_items=restore_plan(payload)
+        if job.get("remote_request_id") and (not fresh_info.get("_restore_recreate") or any(x["existed"] for x in fresh_items)):
+            raise AppError("Remote destination is no longer unused",409)
         require_restore_comparison(payload,restore_comparison(fresh_version,fresh_folder,fresh_info,fresh_items))
         require_restore_storage_approval(payload,fresh_info,fresh_items)
         if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or fresh_info.get("_restore_create_network")!=info.get("_restore_create_network") or fresh_info.get("_restore_networks")!=info.get("_restore_networks") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
@@ -5969,7 +6046,7 @@ def require_restore_comparison(payload,comparison):
         raise AppError("Restore configuration changed or was not reviewed; reopen the restore wizard",409)
 
 
-def start_restore(payload):
+def start_restore(payload,remote_context=None):
     with MIGRATION_START_LOCK:
         if active_source_job() or active_destination_transaction():
             raise AppError("Another operation is active or requires recovery",409)
@@ -5984,6 +6061,8 @@ def start_restore(payload):
         if info.get("_restore_cross_server") and payload.get("cross_server_confirmed") is not True:
             raise AppError("Cross-server recovery requires explicit approval",409)
         job={**destination,"backup_origin_server_name":version["server_name"],"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
+        if remote_context:
+            job.update(remote_context)
         backup_save(job)
         threading.Thread(target=restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
@@ -6257,6 +6336,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/remote-start":
+                self._json(202,remote_restore_plan_request(payload,execute=True))
+            elif path == "/api/restores/remote-status":
+                self._json(200,proxy_remote_restore_status(payload))
             elif path == "/api/restores/remote-plan-preview":
                 self._json(200,remote_restore_plan_request(payload))
             elif path == "/api/restores/remote-copy":
@@ -6336,6 +6419,12 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
         job_id = str(payload.get("job_id") or "")
         peer_id = self.headers.get("X-Migrator-Peer", "")
+        if path == "/peer/restore/start":
+            self._json(202,remote_restore_start(payload,peer_id))
+            return
+        if path == "/peer/restore/status":
+            self._json(200,remote_restore_status(payload,peer_id))
+            return
         if path == "/peer/restore/plan-preview":
             self._json(200,remote_restore_plan_preview(payload))
             return

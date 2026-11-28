@@ -1372,12 +1372,12 @@ async function openRestoreOptions(id,remoteTarget=null){
   const el=(tag,text,parent=root)=>{const x=document.createElement(tag);if(text!=null)x.textContent=text;parent.append(x);return x;};
   const heading=el("h2","Restore Manager");
   const steps=el("p","1. Configure → 2. Validate → 3. Approve & restore");steps.className="restore-manager-steps";
-  el("p",v.container_name+" · "+v.server_name+" → "+(remoteTarget?.name||catalogStorageServer?.server_name||"Unknown")+(remoteTarget?" (remote preview only)":" (current server)"));
+  el("p",v.container_name+" · "+v.server_name+" → "+(remoteTarget?.name||catalogStorageServer?.server_name||"Unknown")+(remoteTarget?" (remote destination)":" (current server)"));
   const error=el("p","Loading destination inventory…");error.setAttribute("role","status");
   const body=el("div",null);const controls=el("div",null);controls.className="restore-manager-actions";
   const close=el("button","Close",controls);close.className="secondary";close.onclick=()=>{++restoreManagerSession;root.hidden=true;root.replaceChildren();};
   const base={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
-  const request=(route,payload)=>{if(remoteTarget){if(!["options","plan","group-plan"].includes(route))throw Error("Remote execution is not enabled");return api("/api/restores/remote-plan-preview",{method:"POST",body:JSON.stringify({...base,destination_server_id:remoteTarget.id,remote_root:remoteTarget.root,remote_confirmed:true,route,configuration:payload})});}return api("/api/restores/"+route,{method:"POST",body:JSON.stringify(payload)});};
+  const request=(route,payload)=>{if(remoteTarget){if(!["options","plan","group-plan","start"].includes(route))throw Error("Remote method not supported");return api("/api/restores/"+(route==="start"?"remote-start":"remote-plan-preview"),{method:"POST",body:JSON.stringify({...base,destination_server_id:remoteTarget.id,remote_root:remoteTarget.root,remote_confirmed:true,route,request_id:payload.remote_request_id,configuration:payload})});}return api("/api/restores/"+route,{method:"POST",body:JSON.stringify(payload)});};
   try{
     const o=await request("options",base);
     if(session!==restoreManagerSession)return;
@@ -1391,8 +1391,8 @@ async function openRestoreOptions(id,remoteTarget=null){
     if(o.group_count>1)methods.push(["group","Restore group"]);
     if(!methods.length)throw Error("No supported restoration method for this backup");
     const remote=section("Select another paired server",body,true);remote.hidden=!!remoteTarget;
-    if(remoteTarget){const back=el("button","Return to local destination",body);back.className="secondary";back.onclick=()=>openRestoreOptions(id);el("p","Remote preview only. No container or appdata will be modified.",body);}
-    el("p","Check whether this exact backup already exists on a remote server. Restoration still runs in the destination WebUI.",remote);
+    if(remoteTarget){const back=el("button","Return to local destination",body);back.className="secondary";back.onclick=()=>openRestoreOptions(id);el("p","Remote restoration supports new containers and unused storage only. Existing container replacement requires its local WebUI.",body);}
+    el("p","Check whether this exact backup already exists on a remote server. Eligible new containers can be restored remotely.",remote);
     const peerPick=pick(remote,"Remote server",[["","Select paired server"],...state.servers.filter(s=>!s.local&&s.connected).map(s=>[s.server_id,s.server_name])]);
     const remoteRoot=field(remote,"Backup folder on remote server",base.root);
     const remoteButton=el("button","Check remote backup and destination",remote);remoteButton.className="secondary";
@@ -1420,7 +1420,7 @@ async function openRestoreOptions(id,remoteTarget=null){
         if(result.status==="verified_copy"){
           el("p",result.existing?"Original container name exists on destination.":"Original container name is available.",remoteStatus);
           el("p","Supported existing networks: "+(result.networks||[]).map(n=>n.name+" ("+n.driver+")").join(", "),remoteStatus);
-          el("p","Configure and validate using the remote server inventory. Execution is not yet enabled.",remoteStatus);
+          el("p","Configure and validate using the remote server inventory. New containers with unused storage can be restored remotely.",remoteStatus);
           const consent=field(remoteStatus,"Approve configuration review over trusted LAN; unmasked environment values may be transmitted",false,"checkbox");
           const configure=el("button","Configure remote restoration",remoteStatus);configure.className="primary";configure.disabled=true;consent.onchange=()=>configure.disabled=!consent.checked;
           configure.onclick=()=>openRestoreOptions(id,{id:target.server_id,name:target.server_name,root:remoteRoot.value.trim()});
@@ -1552,13 +1552,13 @@ async function openRestoreOptions(id,remoteTarget=null){
       el("p","Server validation passed for the displayed configuration. Review all changes before starting.",review);
       el("p","Destination: "+p.destination.server_name+" · "+(p.container||p.containers?.join(" → ")),review);
       const approved=field(review,"I approve this exact configuration and destination",false,"checkbox");
-      const cross=p.cross_server||method.value==="group"?field(review,"Confirm source is fenced before manual startup; keep Unraid autostart disabled",false,"checkbox"):null;
+      const cross=remoteTarget||p.cross_server||method.value==="group"?field(review,"Confirm source is fenced before manual startup; keep Unraid autostart disabled",false,"checkbox"):null;
       const dep=p.recreate&&p.socket?field(review,"Approve Docker socket access (host-level Docker control)",false,"checkbox"):null;
       const modules=p.recreate&&p.modules?field(review,"Approve read-only host kernel modules",false,"checkbox"):null;
       const groupDep=p.runtime_dependencies?field(review,"Approve archived runtime dependencies including Docker socket / kernel modules",false,"checkbox"):null;
       const existing=p.existing_container_id?field(review,"Approve data-only restore into the identified existing container, preserving its configuration",false,"checkbox"):null;
       if(p.existing_paths?.length)el("p","Existing directories: "+p.existing_paths.join(", "),review);
-      const policy=p.cross_server&&p.existing_paths?.length&&!p.existing_container_id&&!p.replace_id?pick(review,"Existing data policy",[["preserve","Preserve original data"],["delete","Delete previous data after recreation"]]):null;
+      const policy=!remoteTarget&&p.cross_server&&p.existing_paths?.length&&!p.existing_container_id&&!p.replace_id?pick(review,"Existing data policy",[["preserve","Preserve original data"],["delete","Delete previous data after recreation"]]):null;
       const deletion=policy?field(review,"For deletion type DELETE ORIGINAL DATA (not runtime-health-tested)") :null;
       const replacement=p.replace_id?field(review,"Type REPLACE CONTAINER — original stopped and renamed; never start it against restored data"):null;
       const permanent=method.value==="delete"?field(review,"Type DELETE PREVIOUS CONTAINER — irreversible removal of original writable layer and approved appdata after stopped recreation; backup retained"):null;
@@ -1593,20 +1593,21 @@ async function openRestoreOptions(id,remoteTarget=null){
         if(session!==restoreManagerSession||rev!==revision)return;
         if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
         draft=p;plan=result;renderSettings(result);
-        if(remoteTarget){review.hidden=false;review.open=true;review.replaceChildren();el("summary","3. Remote validation result",review);el("p","Remote planning passed. No restore has started. Reconfigure and validate again in the destination WebUI before execution.",review);start.hidden=true;start.disabled=true;steps.textContent="1. Configured ✓ → 2. Remote validation ✓";error.textContent="Remote configuration validated (preview only).";review.scrollIntoView({block:"nearest"});return;}
+        if(remoteTarget&&(!result.recreate||result.replace_id||result.existing_paths?.length||method.value==="group"||method.value==="delete")){review.hidden=false;review.open=true;review.replaceChildren();el("summary","3. Remote validation result",review);el("p","This method requires the destination WebUI. Remote execution currently requires a new container and unused storage.",review);start.hidden=true;start.disabled=true;error.textContent="Remote plan validated; execution restricted.";return;}
         renderApprovals(result);validate.hidden=true;start.hidden=false;steps.textContent="1. Configured ✓ → 2. Validated ✓ → 3. Approve & restore";error.textContent="Configuration validated. Complete the safety approvals below to enable Start restoration.";review.scrollIntoView({block:"nearest"});
       }catch(e){error.textContent="Validation failed: "+e.message;}finally{busy=false;validate.disabled=previewPending||!draft;}
     };
     start.onclick=async()=>{
-      if(remoteTarget||busy||!plan||!draft)return;busy=true;start.disabled=true;validate.disabled=true;
+      if(busy||!plan||!draft)return;busy=true;start.disabled=true;validate.disabled=true;
       try{
         const approvals=readApprovals();const p={...draft,...approvals};
+        if(remoteTarget){if(!globalThis.crypto?.randomUUID)throw Error("Remote execution needs a secure browser context (HTTPS or localhost)");p.remote_request_id=crypto.randomUUID();}
         body.inert=true;close.disabled=true;
-        const job=await request(method.value==="group"?"group-start":"start",p);
-        jobId=job.id;trackedBackupId=jobId;backupSeenActive.add(jobId);error.textContent="Restore started.";
+        let job;try{job=await request(method.value==="group"?"group-start":"start",p);}catch(e){if(!remoteTarget)throw e;job={id:null,status:"unconfirmed"};}
+        jobId=job.id;if(!remoteTarget){trackedBackupId=jobId;backupSeenActive.add(jobId);}error.textContent=remoteTarget?"Remote request "+p.remote_request_id+" submitted; checking destination status.":"Restore started.";
         basic.hidden=settings.hidden=review.hidden=true;progress.hidden=false;progress.open=true;validate.hidden=start.hidden=true;
         const status=el("p","Queued",progress);const bar=el("progress",null,progress);const log=el("pre","",progress);
-        const poll=async()=>{if(session!==restoreManagerSession)return;try{const result=await api("/api/backups");const j=(result.jobs||[]).find(x=>x.id===jobId);if(j){status.textContent=j.status+" · "+j.phase+" · "+(j.detail||j.error||"");if(Number.isFinite(j.units_done)&&j.units_total>0){bar.max=j.units_total;bar.value=j.units_done;}else bar.removeAttribute("value");log.textContent=(j.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");if(backupTerminal(j)){bar.hidden=true;await loadBackupHistory();return;}}}catch(e){status.textContent="Status unavailable: "+e.message;}setTimeout(poll,2000);};poll();
+        const poll=async()=>{if(session!==restoreManagerSession)return;try{const result=remoteTarget?await api("/api/restores/remote-status",{method:"POST",body:JSON.stringify({destination_server_id:remoteTarget.id,request_id:p.remote_request_id})}):await api("/api/backups");const j=remoteTarget?result:(result.jobs||[]).find(x=>x.id===jobId);if(j){if(j.status==="not_found"){status.textContent="Request not confirmed on destination. Do not resubmit until you check destination history. Request "+p.remote_request_id;setTimeout(poll,4000);return;}status.textContent=j.status+" · "+j.phase+" · "+(j.detail||j.error||"");if(Number.isFinite(j.units_done)&&j.units_total>0){bar.max=j.units_total;bar.value=j.units_done;}else bar.removeAttribute("value");log.textContent=(j.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");if(backupTerminal(j)){bar.hidden=true;if(remoteTarget){for(const report of j.configuration_reports||[]){el("h4","Configuration verification · "+report.container,progress);for(const [k,v] of Object.entries(report.checks||{}))el("p",k+" — "+v,progress);}}else await loadBackupHistory();return;}}}catch(e){status.textContent="Status unavailable: "+e.message;}setTimeout(poll,2000);};poll();
       }catch(e){invalidate();error.textContent="Restore not started: "+e.message;validate.disabled=false;}finally{busy=false;body.inert=false;close.disabled=false;}
     };
   }catch(e){error.textContent=e.message;}

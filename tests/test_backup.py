@@ -505,3 +505,22 @@ class BackupTests(unittest.TestCase):
     def test_remote_restore_preview_requires_explicit_consent(self):
         with self.assertRaises(m.AppError):
             m.remote_restore_plan_request({"route":"plan"})
+
+    def test_remote_restore_status_is_peer_scoped(self):
+        import uuid
+        rid=str(uuid.uuid4())
+        job={"remote_request_id":rid,"remote_request_peer":"peer-a","id":"job","status":"running"}
+        with patch.object(m,"backup_records",return_value=[job]), patch.object(m,"load_state",return_value={"server_id":"target"}), patch.object(m,"public_server_info",return_value={"server_id":"target"}):
+            payload={"request_id":rid,"destination_server_id":"target"}
+            self.assertEqual(m.remote_restore_status(payload,"peer-a")["status"],"running")
+            self.assertEqual(m.remote_restore_status(payload,"peer-b")["status"],"not_found")
+
+    def test_remote_restore_duplicate_request_returns_existing_job(self):
+        import uuid,hashlib,json
+        payload={"request_id":str(uuid.uuid4()),"destination_server_id":"target","route":"start"}
+        job={"remote_request_id":payload["request_id"],"remote_request_peer":"peer-a","remote_request_digest":hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest(),"id":"job","status":"running"}
+        with patch.object(m,"backup_records",return_value=[job]),patch.object(m,"load_state",return_value={"server_id":"target"}),patch.object(m,"public_server_info",return_value={"server_id":"target"}),patch.object(m,"start_restore") as start:
+            self.assertEqual(m.remote_restore_start(payload,"peer-a")["id"],"job")
+            start.assert_not_called()
+            with self.assertRaises(m.AppError):
+                m.remote_restore_start({**payload,"configuration":{"changed":True}},"peer-a")
