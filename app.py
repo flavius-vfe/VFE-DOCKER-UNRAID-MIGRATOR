@@ -4813,6 +4813,10 @@ def restore_plan(payload, group_provider=False):
     if payload.get("configuration_edits") is not None:
         if group_provider:
             raise AppError("Group configuration editing is not supported",409)
+        if payload.get("adapt_host_metadata") is True:
+            config=info.setdefault("Config",{})
+            metadata={"HOST_HOSTNAME":public_server_info()["server_name"],"HOST_CONTAINERNAME":target_name}
+            config["Env"]=[v.partition("=")[0]+"="+metadata[v.partition("=")[0]] if v.partition("=")[0] in metadata else v for v in config.get("Env") or []]
         apply_restore_config_edits(info,payload,client,manifest)
     return version,folder,info,items
 
@@ -5666,6 +5670,8 @@ def restore_comparison_member(manifest,folder,info,items,group=False):
     current=DockerClient().inspect_container(found["Id"]) if found else None
     proposed=restore_configuration_view(info,name,info.get("_restore_repository"),planned=True)
     if info.get("_restore_recreate"):
+        if not info.get("_restore_ipv4"):
+            proposed["IPv4"]="Automatic (assigned at startup)"
         if group or info.get("_restore_cross_server") or info.get("_restore_alternate") or info.get("_restore_replace_id") or info.get("_restore_network_id"):
             proposed["Restart policy"]={"Name":"no","MaximumRetryCount":0}
     elif info.get("_restore_cross_server"):

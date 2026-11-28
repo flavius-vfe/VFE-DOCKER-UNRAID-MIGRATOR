@@ -1277,7 +1277,7 @@ function configureAlternateRestore(plan){
   });
 }
 
-async function openRestoreOptions(id){
+async function legacyRestoreOptions(id){
   const v=catalogVersions.find(x=>x.id===id);if(!v)return;
   try{
     const o=await api("/api/restores/options",{method:"POST",body:JSON.stringify({root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path})});
@@ -1362,4 +1362,180 @@ function reviewRestoreComparison(plan,allowEdit=false){
     const cancel=document.createElement("button");cancel.className="secondary";cancel.textContent="Cancel / change settings";cancel.onclick=()=>finish(false);
     d.append(approve,cancel);d.addEventListener("cancel",e=>{e.preventDefault();finish(false);});document.body.append(d);d.showModal();
   });
+}
+
+let restoreManagerSession=0;
+async function openRestoreOptions(id){
+  const v=catalogVersions.find(x=>x.id===id);if(!v)return;
+  const root=$("restoreManager"),session=++restoreManagerSession;
+  root.hidden=false;root.replaceChildren();root.scrollIntoView({block:"start"});
+  const el=(tag,text,parent=root)=>{const x=document.createElement(tag);if(text!=null)x.textContent=text;parent.append(x);return x;};
+  const heading=el("h2","Restore Manager");
+  el("p",v.container_name+" · "+v.server_name+" → "+(catalogStorageServer?.server_name||"Unknown")+" (current server only)");
+  const error=el("p","Loading destination inventory…");error.setAttribute("role","status");
+  const body=el("div",null);const controls=el("div",null);controls.className="restore-manager-actions";
+  const close=el("button","Close",controls);close.className="secondary";close.onclick=()=>{++restoreManagerSession;root.hidden=true;root.replaceChildren();};
+  const base={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
+  const request=(route,payload)=>api("/api/restores/"+route,{method:"POST",body:JSON.stringify(payload)});
+  try{
+    const o=await request("options",base);
+    if(session!==restoreManagerSession)return;
+    if(o.destination?.server_id!==catalogStorageServer?.server_id)throw Error("Destination changed; refresh history");
+    error.textContent="";
+    const field=(parent,label,value="",type="text")=>{const l=el("label",label,parent);const i=el("input",null,l);i.type=type;if(type==="checkbox")i.checked=!!value;else i.value=value;return i;};
+    const pick=(parent,label,options)=>{const l=el("label",label,parent);const i=el("select",null,l);for(const [value,name] of options){const a=el("option",name,i);a.value=value;}return i;};
+    const section=(title,parent=body,collapsed=false)=>{const d=el("details",null,parent);d.open=!collapsed;el("summary",title,d);return d;};
+    const methods=[];
+    if(!o.dependent){methods.push(["normal",o.existing?"Restore existing — keep configuration":"Create and restore"],["new","Restore as new — isolated data"]);if(o.existing&&(o.source_networks||[]).length<=1)methods.push(["replace","Replace — preserve original"],["delete","Delete and replace permanently"]);}
+    if(o.group_count>1)methods.push(["group","Restore group"]);
+    if(!methods.length)throw Error("No supported restoration method for this backup");
+    const basic=section("1. Destination and recovery method");
+    const method=pick(basic,"Restore method",methods);
+    const name=field(basic,"New container name",v.container_name+"-recovered");
+    const network=pick(basic,"Destination network",[["","Keep supported archived network"],...(o.networks||[]).map(n=>[n.id,n.name+" ("+n.driver+")"]),["create","Create private bridge"]]);
+    const same=(o.networks||[]).find(n=>n.name===o.source_network);if(same)network.value=same.id;
+    const ip=field(basic,"Optional static IPv4 (blank = automatic)");
+    const ipConfirm=field(basic,"Confirm IP unused on LAN and excluded from DHCP",false,"checkbox");
+    const netName=field(basic,"New bridge name");const subnet=field(basic,"New private IPv4 subnet");
+    const netConfirm=field(basic,"Confirm subnet does not overlap LAN/VPN; created network retained on failure",false,"checkbox");
+    const multi=!o.dependent&&(o.source_networks||[]).length>1;
+    const mappings=multi?o.source_networks.map(source=>[source,pick(basic,"Map "+source,[["","Select network"],...(o.networks||[]).filter(n=>n.driver==="bridge"&&n.name!=="bridge").map(n=>[n.id,n.name])])]):[];
+    for(const [source,i] of mappings){const n=(o.networks||[]).find(n=>n.name===source);if(n)i.value=n.id;}
+    const multiConfirm=field(basic,"Approve all network mappings with automatic addressing",false,"checkbox");
+    const socket=field(basic,"Reconnect socket from archived XML (grants host-level Docker control)",false,"checkbox");
+    const adapt=field(basic,"Update HOST_HOSTNAME and HOST_CONTAINERNAME to destination",true,"checkbox");
+    const settings=section("2. Compare and configure");
+    const review=section("3. Review and safety approvals");
+    const progress=section("4. Live restoration progress");progress.hidden=true;
+    const validate=el("button","Validate configuration",controls);validate.className="primary";
+    const start=el("button","Start restoration",controls);start.className="primary";start.disabled=true;
+    let draft=null,plan=null,readSettings=null,readApprovals=null,busy=false,jobId=null;
+    const invalidate=()=>{start.disabled=true;plan=null;review.replaceChildren();el("summary","3. Review and safety approvals",review);};
+    const visible=(i,on)=>{i.parentElement.hidden=!on;};
+    const refreshBasic=()=>{
+      const fresh=method.value==="new"||method.value==="normal"&&!o.existing;
+      visible(name,method.value==="new");visible(network,fresh&&o.network_selectable);
+      const n=(o.networks||[]).find(x=>x.id===network.value);
+      visible(ip,fresh&&o.network_selectable&&!!n?.static_ipv4);visible(ipConfirm,!ip.parentElement.hidden);
+      for(const i of [netName,subnet,netConfirm])visible(i,fresh&&o.network_selectable&&network.value==="create");
+      for(const [,i] of mappings)visible(i,fresh&&multi);visible(multiConfirm,fresh&&multi);
+      visible(socket,fresh&&o.template_socket);visible(adapt,method.value!=="group"&&(fresh||["replace","delete"].includes(method.value)));
+    };
+    const basicPayload=()=>{
+      const p={...base,adapt_host_metadata:!adapt.parentElement.hidden&&adapt.checked};
+      if(method.value==="new")p.alternate_name=name.value.trim();
+      if(["replace","delete"].includes(method.value))p.replace_container=true;
+      if(method.value==="delete")p.permanent_replace=true;
+      if(!socket.parentElement.hidden&&socket.checked){p.restore_template_socket=true;p.socket_confirmed=true;}
+      if(!network.parentElement.hidden){
+        const n=(o.networks||[]).find(x=>x.id===network.value);
+        if(n){p.restore_network=n.name;p.restore_network_id=n.id;if(!ip.parentElement.hidden&&ip.value.trim()){p.restore_ipv4=ip.value.trim();p.restore_ipv4_confirmed=ipConfirm.checked;}}
+        if(network.value==="create"){p.restore_create_network={name:netName.value.trim(),subnet:subnet.value.trim()};p.restore_create_network_confirmed=netConfirm.checked;}
+      }
+      if(!multiConfirm.parentElement.hidden){p.restore_networks=Object.fromEntries(mappings.map(([source,i])=>{const n=(o.networks||[]).find(n=>n.id===i.value);if(!n)throw Error("Map every archived network");return [source,{name:n.name,id:n.id}];}));p.restore_networks_confirmed=multiConfirm.checked;}
+      return p;
+    };
+    const stable=v=>v&&typeof v==="object"?Array.isArray(v)?v.map(stable):Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])])):v;
+    const fmt=(key,v)=>{
+      if(v==null||v==="")return "Not set";
+      if(key==="Ports")return Object.entries(v).flatMap(([k,bs])=>(bs||[]).map(b=>(b.HostIp||"All interfaces")+":"+b.HostPort+" → "+k)).join("\n")||"Not published";
+      if(key==="Mounts")return v.map(m=>m.source+" → "+m.target+" ("+m.mode+")").join("\n")||"None";
+      if(key==="Restart policy")return v.Name||"no";
+      if(key==="Memory limit (bytes)"||key==="CPU limit (nano CPUs)")return v===0?"Unlimited":key.startsWith("Memory")?(v/1048576)+" MiB":(v/1e9)+" CPUs";
+      if(typeof v==="object")return Array.isArray(v)?v.join("\n")||"None":Object.entries(v).map(([k,x])=>k+": "+String(x)).join("\n");
+      return String(v);
+    };
+    function renderSettings(p){
+      settings.replaceChildren();el("summary","2. Compare and configure",settings);
+      const storage=[],ports=[],editReaders=[];
+      if(p.alternate)for(const [source,target] of Object.entries(p.storage_map||{}))storage.push([source,field(settings,"Original storage: "+source,target)]);
+      if(p.alternate||p.network_selected)for(const key of (p.network_selected&&p.network_driver!=="bridge"?[]:p.port_options||[])){
+        const original=p.comparison?.[0]?.original?.Ports?.[key]||[];
+        ports.push([key,field(settings,"Host port for "+key+" · original "+(original.map(b=>b.HostPort).join(", ")||"not published")+" (blank disables)",p.port_bindings?.[key]?.[0]?.HostPort||"","number")]);
+      }
+      for(const m of p.comparison||[]){
+        el("h4",m.name,settings);
+        const table=el("table",null,settings);table.className="restore-comparison-table";
+        const head=el("tr",null,table);for(const title of ["Setting","Original backup",...(m.current?["Current destination"]:[]),"Proposed"])el("th",title,head);
+        const advanced=section("Advanced settings · "+m.name,settings,true);
+        const advTable=el("table",null,advanced);advTable.className="restore-comparison-table";
+        const envSection=section("Environment variables · "+m.name+" (visible values)",settings,true);
+        const envTable=el("table",null,envSection);envTable.className="restore-comparison-table";
+        const envMap=xs=>Object.fromEntries((xs||[]).map(x=>{const i=x.indexOf("=");return [x.slice(0,i),x.slice(i+1)];}));
+        const old=envMap(m.original.Environment),cur=envMap(m.current?.Environment),proposed=envMap(m.proposed.Environment),envInputs=[];
+        for(const k of [...new Set([...Object.keys(old),...Object.keys(cur),...Object.keys(proposed)])].sort()){
+          const row=el("tr",null,envTable);el("th",k,row);el("td",old[k]??"Not set",row);if(m.current)el("td",cur[k]??"Not set",row);
+          const td=el("td",null,row);if(m.editable&&Object.hasOwn(proposed,k))envInputs.push([k,field(td,"",proposed[k])]);else td.textContent=proposed[k]??"Not set";
+        }
+        if(m.editable)editReaders.push(e=>{const vals=Object.fromEntries(envInputs.map(([k,i])=>[k,i.value]));if(JSON.stringify(stable(vals))!==JSON.stringify(stable(proposed)))e.environment=vals;});
+        const editable={"Repository":"repository","CPU shares":"cpu_shares","CPU limit (nano CPUs)":"nano_cpus","Memory limit (bytes)":"memory"};
+        for(const key of Object.keys(m.original)){
+          if(key==="Environment")continue;
+          const tableTarget=["Name","Repository","Exact image ID","Network mode","Network attachments","IPv4","Ports","Mounts","Restart policy"].includes(key)?table:advTable;
+          const row=el("tr",null,tableTarget);el("th",key,row);
+          el("td",fmt(key,m.original[key]),row);if(m.current)el("td",fmt(key,m.current[key]),row);
+          const td=el("td",null,row);
+          if(m.editable&&editable[key]){
+            const val=m.proposed[key]??0,i=field(td,"",val,key==="Repository"?"text":"number");
+            editReaders.push(e=>{if(i.value!==String(val))e[editable[key]]=key==="Repository"?i.value.trim():Number(i.value);});
+          }else td.textContent=fmt(key,m.proposed[key]);
+          if(JSON.stringify(stable(m.original[key]))!==JSON.stringify(stable(m.proposed[key])))row.className="restore-comparison-changed";
+        }
+      }
+      readSettings=p0=>{
+        const p={...p0};
+        if(storage.length)p.alternate_storage=Object.fromEntries(storage.map(([k,i])=>[k,i.value.trim()]));
+        if(p.alternate||plan?.network_selected||draft?.restore_network||draft?.restore_networks||draft?.restore_create_network)p.alternate_ports=Object.fromEntries(ports.filter(([,i])=>i.value!=="").map(([k,i])=>[k,Number(i.value)]));
+        const edits={...(p.configuration_edits||{})};editReaders.forEach(fn=>fn(edits));if(Object.keys(edits).length)p.configuration_edits=edits;
+        return p;
+      };
+    }
+    function renderApprovals(p){
+      review.replaceChildren();el("summary","3. Review and safety approvals",review);
+      el("p","Server validation passed for the displayed configuration. Review all changes before starting.",review);
+      el("p","Destination: "+p.destination.server_name+" · "+(p.container||p.containers?.join(" → ")),review);
+      const approved=field(review,"I approve this exact configuration and destination",false,"checkbox");
+      const cross=p.cross_server||method.value==="group"?field(review,"Confirm source is fenced before manual startup; keep Unraid autostart disabled",false,"checkbox"):null;
+      const dep=p.recreate&&p.socket?field(review,"Approve Docker socket access (host-level Docker control)",false,"checkbox"):null;
+      const modules=p.recreate&&p.modules?field(review,"Approve read-only host kernel modules",false,"checkbox"):null;
+      const groupDep=p.runtime_dependencies?field(review,"Approve archived runtime dependencies including Docker socket / kernel modules",false,"checkbox"):null;
+      const existing=p.existing_container_id?field(review,"Approve data-only restore into the identified existing container, preserving its configuration",false,"checkbox"):null;
+      if(p.existing_paths?.length)el("p","Existing directories: "+p.existing_paths.join(", "),review);
+      const policy=p.cross_server&&p.existing_paths?.length&&!p.existing_container_id&&!p.replace_id?pick(review,"Existing data policy",[["preserve","Preserve original data"],["delete","Delete previous data after recreation"]]):null;
+      const deletion=policy?field(review,"For deletion type DELETE ORIGINAL DATA (not runtime-health-tested)") :null;
+      const replacement=p.replace_id?field(review,"Type REPLACE CONTAINER — original stopped and renamed; never start it against restored data"):null;
+      const permanent=method.value==="delete"?field(review,"Type DELETE PREVIOUS CONTAINER — irreversible removal of original writable layer and approved appdata after stopped recreation; backup retained"):null;
+      readApprovals=()=>{
+        if(!approved.checked||[cross,dep,modules,groupDep,existing].some(i=>i&&!i.checked))throw Error("Complete all applicable approvals");
+        if(replacement&&replacement.value!=="REPLACE CONTAINER"||permanent&&permanent.value!=="DELETE PREVIOUS CONTAINER"||policy?.value==="delete"&&deletion.value!=="DELETE ORIGINAL DATA")throw Error("Enter the exact destructive confirmation phrase");
+        return {confirmed:true,destination_server_id:p.destination.server_id,comparison_digest:p.comparison_digest,socket_confirmed:!!dep?.checked||!!draft.socket_confirmed,modules_confirmed:!!modules?.checked,runtime_confirmed:!!groupDep?.checked,cross_server_confirmed:!!cross?.checked,preserve_existing_paths:(p.cross_server||p.replace_id)?(p.existing_paths||[]).slice().sort():[],existing_storage_policy:policy?.value||"preserve",delete_confirmation:deletion?.value||"",existing_container_id:p.existing_container_id||"",existing_container_confirmed:!!existing?.checked,alternate_confirmed:!!p.alternate,replace_container_id:p.replace_id||"",replace_confirmation:replacement?.value||"",permanent_confirmation:permanent?.value||""};
+      };
+    }
+    basic.addEventListener("input",()=>{refreshBasic();invalidate();draft=null;readSettings=null;settings.replaceChildren();el("summary","2. Compare and configure",settings);});
+    settings.addEventListener("input",invalidate);
+    refreshBasic();
+    validate.onclick=async()=>{
+      if(busy)return;busy=true;validate.disabled=true;start.disabled=true;error.textContent="Validating…";
+      try{
+        const p=draft&&readSettings?readSettings(draft):basicPayload();
+        const result=await request(method.value==="group"?"group-plan":"plan",p);
+        if(session!==restoreManagerSession)return;
+        if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
+        const first=!draft;draft=p;plan=result;renderSettings(result);
+        if(first&&(result.alternate||result.network_selected)){error.textContent="Review storage and ports, then validate again.";return;}
+        renderApprovals(result);start.disabled=false;error.textContent="Validation completed. Review and approve the configuration.";
+      }catch(e){error.textContent=e.message;}finally{busy=false;validate.disabled=false;}
+    };
+    start.onclick=async()=>{
+      if(busy||!plan||!draft)return;busy=true;start.disabled=true;validate.disabled=true;
+      try{
+        const approvals=readApprovals();const p={...draft,...approvals};
+        const job=await request(method.value==="group"?"group-start":"start",p);
+        jobId=job.id;trackedBackupId=jobId;backupSeenActive.add(jobId);error.textContent="Restore started.";
+        basic.hidden=settings.hidden=review.hidden=true;progress.hidden=false;progress.open=true;validate.hidden=start.hidden=true;
+        const status=el("p","Queued",progress);const bar=el("progress",null,progress);const log=el("pre","",progress);
+        const poll=async()=>{if(session!==restoreManagerSession)return;try{const result=await api("/api/backups");const j=(result.jobs||[]).find(x=>x.id===jobId);if(j){status.textContent=j.status+" · "+j.phase+" · "+(j.detail||j.error||"");if(Number.isFinite(j.units_done)&&j.units_total>0){bar.max=j.units_total;bar.value=j.units_done;}else bar.removeAttribute("value");log.textContent=(j.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");if(backupTerminal(j)){bar.hidden=true;await loadBackupHistory();return;}}}catch(e){status.textContent="Status unavailable: "+e.message;}setTimeout(poll,2000);};poll();
+      }catch(e){error.textContent=e.message;validate.disabled=false;start.disabled=false;}finally{busy=false;}
+    };
+  }catch(e){error.textContent=e.message;}
 }
