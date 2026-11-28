@@ -1390,6 +1390,34 @@ async function openRestoreOptions(id){
     if(!o.dependent){methods.push(["normal",o.existing?"Restore existing — keep configuration":"Create and restore"],["new","Restore as new — isolated data"]);if(o.existing&&(o.source_networks||[]).length<=1)methods.push(["replace","Replace — preserve original"],["delete","Delete and replace permanently"]);}
     if(o.group_count>1)methods.push(["group","Restore group"]);
     if(!methods.length)throw Error("No supported restoration method for this backup");
+    const remote=section("Check another paired server (read-only)",body,true);
+    el("p","Check whether this exact backup already exists on a remote server. Restoration still runs in the destination WebUI.",remote);
+    const peerPick=pick(remote,"Remote server",[["","Select paired server"],...state.servers.filter(s=>!s.local&&s.connected).map(s=>[s.server_id,s.server_name])]);
+    const remoteRoot=field(remote,"Backup folder on remote server",base.root);
+    const remoteButton=el("button","Check remote backup and destination",remote);remoteButton.className="secondary";
+    const remoteStatus=el("div","",remote);remoteStatus.setAttribute("role","status");
+    let remoteRevision=0;
+    remote.addEventListener("input",()=>{remoteRevision++;remoteStatus.replaceChildren();});
+    remoteButton.onclick=async()=>{
+      if(!peerPick.value){remoteStatus.textContent="Select a paired server.";return;}
+      const rev=++remoteRevision;remoteButton.disabled=true;remoteStatus.textContent="Checking remote backup integrity…";
+      try{
+        const result=await request("remote-discovery",{...base,destination_server_id:peerPick.value,remote_root:remoteRoot.value.trim()});
+        if(session!==restoreManagerSession||rev!==remoteRevision)return;
+        remoteStatus.replaceChildren();
+        const target=result.destination;
+        el("p",target.server_name+" · "+({verified_copy:"Matching backup verified",missing:"Backup not found; transfer required",ambiguous:"Multiple matching copies; review remotely",different_manifest:"Backup manifest differs; do not assume equivalent"}[result.status]||"Unknown result"),remoteStatus);
+        if(result.status==="verified_copy"){
+          el("p",result.existing?"Original container name exists on destination.":"Original container name is available.",remoteStatus);
+          el("p","Supported existing networks: "+(result.networks||[]).map(n=>n.name+" ("+n.driver+")").join(", "),remoteStatus);
+          el("p","This is not final restore validation. Check storage, ports and approvals on the destination.",remoteStatus);
+        }
+        const peer=state.servers.find(x=>x.server_id===target.server_id);
+        if(peer&&/^\\d{1,3}(\\.\\d{1,3}){3}$/.test(peer.lan_ip||"")&&Number.isInteger(Number(peer.web_port))&&Number(peer.web_port)>0&&Number(peer.web_port)<=65535){
+          const link=el("a","Open "+target.server_name+" WebUI",remoteStatus);link.href="http://"+peer.lan_ip+":"+peer.web_port+"/";link.target="_blank";link.rel="noopener noreferrer";
+        }
+      }catch(e){if(rev===remoteRevision)remoteStatus.textContent=e.message;}finally{remoteButton.disabled=false;}
+    };
     const basic=section("1. Destination and recovery method");
     const method=pick(basic,"Restore method",methods);
     const name=field(basic,"New container name",v.container_name+"-recovered");

@@ -475,3 +475,14 @@ class BackupTests(unittest.TestCase):
     def test_restore_dependency_view_is_generic(self):
         info={"Mounts":[{"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","Mode":"rw"},{"Type":"bind","Source":"/lib/modules","Destination":"/lib/modules","Mode":"ro"}]}
         self.assertEqual({d["kind"] for d in m.restore_dependency_view(info)},{"docker_socket","kernel_modules"})
+
+    def test_remote_restore_discovery_missing_and_ambiguous_are_read_only(self):
+        payload={"root":"/mnt/user/backups/docker","id":"backup","origin_id":"origin","manifest_digest":"digest"}
+        v={"id":"backup","server_id":"origin"}
+        with patch.object(m,"public_server_info",return_value={"server_id":"target"}), patch.object(m,"backup_catalog",return_value=[]):
+            self.assertEqual(m.remote_restore_discovery(payload)["status"],"missing")
+        with patch.object(m,"public_server_info",return_value={"server_id":"target"}), patch.object(m,"backup_catalog",return_value=[v,v]):
+            self.assertEqual(m.remote_restore_discovery(payload)["status"],"ambiguous")
+    def test_remote_restore_discovery_rejects_non_backup_root(self):
+        with self.assertRaises(m.AppError):
+            m.remote_restore_discovery({"root":"/etc"})

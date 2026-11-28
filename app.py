@@ -3684,6 +3684,46 @@ def backup_catalog(path):
     return sorted(result,key=lambda x:x["created_at"],reverse=True)
 
 
+def remote_restore_discovery(payload):
+    # Read-only. Never return archived environment values or peer credentials.
+    root=payload.get("root")
+    if not isinstance(root,str) or not root.startswith("/mnt/"):
+        raise AppError("Select a backup folder under /mnt",400)
+    matches=[v for v in backup_catalog(root) if v["id"]==payload.get("id") and v["server_id"]==payload.get("origin_id")]
+    result={"destination":public_server_info(),"status":"missing","copies":len(matches)}
+    if len(matches)!=1:
+        if matches:
+            result["status"]="ambiguous"
+        return result
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    manifest=verify_backup_folder(folder)
+    digest=hashlib.sha256(safe_backup_child(folder,"manifest.json").read_bytes()).hexdigest()
+    if digest!=payload.get("manifest_digest"):
+        result["status"]="different_manifest"
+        return result
+    result.update(status="verified_copy",container_name=manifest["container_name"],existing=bool(find_container_by_name(manifest["container_name"])),networks=restore_network_options(DockerClient()))
+    return result
+
+
+def check_remote_restore_destination(payload):
+    peer_id=payload.get("destination_server_id")
+    if not isinstance(peer_id,str) or peer_id==load_state()["server_id"]:
+        raise AppError("Select a paired remote destination",400)
+    get_peer(peer_id)
+    matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+    if len(matches)!=1:
+        raise AppError("Local backup version not found",404)
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    verify_backup_folder(folder)
+    digest=hashlib.sha256(safe_backup_child(folder,"manifest.json").read_bytes()).hexdigest()
+    result=signed_peer_json(peer_id,"/peer/restore/discovery","POST",{"root":payload.get("remote_root"),"id":v["id"],"origin_id":v["server_id"],"manifest_digest":digest},timeout=TRANSFER_TIMEOUT)
+    if result.get("destination",{}).get("server_id")!=peer_id:
+        raise AppError("Remote destination identity mismatch",409)
+    return result
+
+
 def backup_catalog_action(payload):
     with MIGRATION_START_LOCK:
         if active_source_job() or active_destination_transaction():
@@ -6030,6 +6070,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/remote-discovery":
+                self._json(200,check_remote_restore_destination(payload))
             elif path == "/api/restores/options":
                 matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
                 if len(matches)!=1:
@@ -6119,6 +6161,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
         job_id = str(payload.get("job_id") or "")
         peer_id = self.headers.get("X-Migrator-Peer", "")
+        if path == "/peer/restore/discovery":
+            self._json(200,remote_restore_discovery(payload))
+            return
         if path in {"/peer/backup/preflight","/peer/backup/reserve","/peer/backup/commit","/peer/backup/abort"}:
             self._json(200,remote_backup_endpoint(path,payload,peer_id,peer))
             return

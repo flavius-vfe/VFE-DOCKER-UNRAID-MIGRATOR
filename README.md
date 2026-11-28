@@ -198,3 +198,7 @@ Restore Manager automatically prepares the initial configuration preview and ref
 ### Application access and runtime dependencies
 
 Every restore comparison includes declared container service ports separately from published host ports, and supported host runtime dependencies. The manager shows expected direct-IP or published endpoints where known; no connectivity or listening service is implied. Missing archived dependencies and XML-only Docker socket mappings are flagged. Existing explicit socket approvals and network restrictions remain unchanged. Regenerated XML retains a recognizable archived HTTP(S) WebUI only when its declared TCP port and destination access model can be resolved; ambiguous URLs remain blank for manual review. No application-specific port guesses are made.
+
+### Centralized remote restore discovery (stage 1)
+
+The Restore Manager can check a selected backup against a paired server's backup folder using the existing signed peer protocol. Both copies must pass archive verification and their manifest bytes must match; ambiguous or missing copies are reported rather than selected automatically. Matching copies show destination name availability and supported existing networks. This is read-only, not full preflight or remote restore execution, and returns no environment values. Use the destination WebUI to finish recovery. Update both agents. Use trusted LAN connections: peer authentication does not encrypt HTTP traffic. Archive transfer and centralized execution remain future work.
