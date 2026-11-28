@@ -128,3 +128,7 @@ For missing cross-server containers with existing unused bind directories, choos
 ### Transactional group rollback preview
 
 On a caught group restoration failure, the agent removes only stopped containers labeled with the current restore job, in reverse dependency order, and returns installed bind directories to their private staging locations after validating directory identity and container usage. No recovered files are deleted. Running or unrelated containers, external network consumers, conflicting paths and uncertain ownership block rollback and require manual recovery. Interrupted jobs across agent restarts still require manual recovery; automatic startup and cleanup are intentionally not enabled.
+
+### Existing cross-server container recovery
+
+A same-name existing standalone destination container can now receive backup data if its image ID and archived mount mappings match. Explicit confirmation binds approval to the destination container ID. Existing configuration is retained, original appdata preserved, and destination left stopped with restart disabled. Failure attempts restoration of prior data and runtime. Destructive replacement, alternate-name recovery and different-image replacement are not enabled for existing containers. Disable Unraid autostart and fence source before starting.

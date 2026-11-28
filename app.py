@@ -4330,6 +4330,11 @@ def require_restore_storage_approval(payload,info,items):
         if payload.get("existing_storage_policy","preserve")!="preserve":
             raise AppError("Deletion is only supported for missing cross-server containers",409)
         return
+    existing_id=info.get("_restore_existing_id")
+    if existing_id and (payload.get("existing_container_id")!=existing_id or payload.get("existing_container_confirmed") is not True):
+        raise AppError("Existing destination container requires explicit identity-specific approval",409)
+    if existing_id and payload.get("existing_storage_policy","preserve")!="preserve":
+        raise AppError("Existing containers currently support preservation only",409)
     required=sorted(x["source"] for x in items if x["existed"] and not x.get("volume"))
     policy=payload.get("existing_storage_policy","preserve")
     if policy not in {"preserve","delete"}:
@@ -4352,14 +4357,19 @@ def restore_plan(payload, group_provider=False):
     if cross_server:
         get_peer(manifest["server_id"])
     existing = find_container_by_name(manifest["container_name"])
-    if cross_server and existing:
-        raise AppError("Cross-server recovery requires an unused container name; existing containers will not be overwritten",409)
+    if cross_server and existing and group_provider:
+        raise AppError("Group recovery requires unused container names",409)
     client = DockerClient()
     recreate = not existing
     cid = existing["Id"] if existing else ""
     info = client.inspect_container(cid) if existing else json.loads(safe_backup_child(folder,"container.json").read_text())
     info["_restore_recreate"] = recreate
     info["_restore_cross_server"] = cross_server
+    info["_restore_existing_id"] = cid if cross_server and existing else ""
+    if cross_server and existing:
+        host=info.get("HostConfig") or {}
+        if host.get("AutoRemove"):
+            raise AppError("Cannot restore into an automatically removed container",409)
     if recreate:
         validate_recreate_config(info, manifest, folder, client, group_provider)
     if is_self_container(cid) or agent_inspect(info):
@@ -4600,7 +4610,7 @@ def restore_worker(job,payload):
             job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
             backup_save(job)
             client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
-            if job["runtime"][0]["running"]:
+            if (client.inspect_container(cid).get("State") or {}).get("Running"):
                 client.stop_container(cid)
             if (client.inspect_container(cid).get("State") or {}).get("Running"):
                 raise AppError("Restore target did not stop",409)
@@ -4645,7 +4655,13 @@ def restore_worker(job,payload):
                 job["recovery_note"]="Recovered container is stopped with restart disabled. Confirm original source is fenced before manually starting. Unraid autostart must remain disabled."
             backup_save(job)
         backup_progress(job,"validating","Recovering runtime and checking health")
-        restore_runtime(job)
+        if cross_server and not recreate:
+            client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
+            if (client.inspect_container(cid).get("State") or {}).get("Running"):
+                raise AppError("Destination container unexpectedly running",409)
+            job["recovery_note"]="Existing destination container configuration retained; restored data installed. Container remains stopped with restart disabled. Fence original source and disable Unraid autostart before startup."
+        else:
+            restore_runtime(job)
         if recreate:
             template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
             target=destination_template_path(manifest["container_name"])
@@ -5204,7 +5220,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":version["container_name"],"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

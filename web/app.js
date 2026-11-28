@@ -1090,8 +1090,9 @@ async function restoreBackupVersion(id){
   try{
     const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
+    if(plan.existing_container_id&&!confirm("A destination container named "+plan.container+" already exists. Restore data into this existing container? Its current Docker configuration and image will be retained, its current appdata preserved, and it will remain stopped with restart disabled after recovery. Cancel to leave it untouched."))return;
     let storagePolicy="preserve",deleteConfirmation="";
-    if(plan.cross_server&&plan.existing_paths?.length){
+    if(plan.cross_server&&plan.existing_paths?.length&&!plan.existing_container_id){
       storagePolicy=await chooseRestoreStorage(plan.existing_paths);
       if(!storagePolicy)return;
       if(storagePolicy==="delete"){
@@ -1103,7 +1104,7 @@ async function restoreBackupVersion(id){
     if(plan.cross_server&&!confirm("Recover this backup on this server? The recovered container will remain STOPPED with Docker restart disabled. Disable Unraid autostart and confirm the original is offline before manually starting."))return;
     if(plan.recreate&&plan.socket&&!confirm("Reconnect the archived Docker socket mount? This grants host-level Docker control."))return;
     if(plan.recreate&&plan.modules&&!confirm("Reconnect the host kernel modules at /lib/modules as read-only? The modules are not restored from backup."))return;
-    const job=await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server,preserve_existing_paths:plan.cross_server?(plan.existing_paths||[]):[],existing_storage_policy:storagePolicy,delete_confirmation:deleteConfirmation})});
+    const job=await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server,preserve_existing_paths:plan.cross_server?(plan.existing_paths||[]):[],existing_storage_policy:storagePolicy,delete_confirmation:deleteConfirmation,existing_container_id:plan.existing_container_id||"",existing_container_confirmed:!!plan.existing_container_id})});
     trackedBackupId=job.id;
     backupSeenActive.add(job.id);
     flash("Restore started. Live status is displayed below.");

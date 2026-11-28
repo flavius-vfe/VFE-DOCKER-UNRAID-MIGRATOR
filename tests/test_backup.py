@@ -244,3 +244,15 @@ class BackupTests(unittest.TestCase):
                 m.group_restore_rollback({"id":"job","group_storage":[entry]},client)
             self.assertFalse(local.exists())
             self.assertEqual((stage/"app"/"data").read_text(),"keep")
+
+    def test_existing_cross_server_container_requires_exact_identity(self):
+        info={"_restore_cross_server":True,"_restore_existing_id":"destination-id"}
+        items=[{"source":"/mnt/user/appdata/demo","existed":True,"volume":None}]
+        payload={"preserve_existing_paths":["/mnt/user/appdata/demo"]}
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,info,items)
+        payload.update(existing_container_id="destination-id",existing_container_confirmed=True)
+        m.require_restore_storage_approval(payload,info,items)
+        payload["existing_storage_policy"]="delete"
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,info,items)
