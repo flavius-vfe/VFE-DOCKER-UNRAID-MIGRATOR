@@ -178,3 +178,12 @@ class BackupTests(unittest.TestCase):
             stored=m.backup_records()[0]
             self.assertEqual(stored["units_done"],1)
             self.assertEqual([e["phase"] for e in stored["events"]],["archiving","verifying"])
+
+    def test_group_restore_order(self):
+        provider={"container_id":"a","container_name":"vpn"}
+        dependent={"container_id":"b","container_name":"client","network_provider":"a"}
+        self.assertEqual(m.group_restore_order([dependent,provider]),["a","b"])
+        with self.assertRaises(m.AppError):
+            m.group_restore_order([dependent])
+        with self.assertRaises(m.AppError):
+            m.group_restore_order([dependent,{**provider,"network_provider":"b"}])

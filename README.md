@@ -112,3 +112,7 @@ Select the entire network namespace group (provider and all consumers). Prefligh
 ### Live backup and restore operations
 
 Backup history refreshes operation status every two seconds while the view is open. It displays current phase, container or storage item, phase-level counts, estimated rsync transfer progress and a persisted event log. Long-running archive/image operations use indeterminate progress rather than fabricated percentages. Clear operation logs hides terminal records and removes their displayed event history while preserving internal retention ownership, archive paths and recovery metadata. Active and recovery-required operations are protected. Group restore remains a future milestone.
+
+### Stopped VPN group recreation preview
+
+Restore group validates every member of a dated group manifest, stages exact images and independent unused bind directories, and recreates missing containers provider-first with dependent NetworkMode rewritten to the new provider ID. All containers remain stopped with restart disabled. Fence original workloads and disable Unraid autostart before starting manually in provider-first order. Existing containers, existing data paths, named volumes, shared storage, Compose and automatic group startup are excluded. A partial failure retains the journal and data for manual recovery; automatic group rollback and template restoration are not implemented. Live progress is shown in Backup history.

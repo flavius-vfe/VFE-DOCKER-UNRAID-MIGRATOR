@@ -1061,7 +1061,8 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  qsa(".backup-group-restore").forEach(b=>b.onclick=()=>restoreBackupGroup(b.dataset.id));
   qsa(".backup-restore").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id));
   qsa(".backup-pin").forEach(b=>b.onclick=()=>{const v=catalogVersions.find(x=>x.id===b.dataset.id);if(v)backupCatalogAction(v.id,v.pinned?"unpin":"pin");});
   qsa(".backup-verify").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"verify"));
@@ -1124,3 +1125,18 @@ $("scheduleCreate").onclick=async()=>{
 };
 
 $("backupDestination").onchange=()=>{$("backupRemoteRow").hidden=$("backupDestination").value===localServer()?.server_id;};
+
+async function restoreBackupGroup(id){
+  const v=catalogVersions.find(x=>x.id===id);
+  if(!v)return;
+  const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
+  try{
+    const plan=await api("/api/restores/group-plan",{method:"POST",body:JSON.stringify(payload)});
+    if(!confirm("Recreate the complete group, stopped, in this order?\n"+plan.containers.join(" → ")+"\nAll names and storage must be unused. Disable Unraid autostart and fence the original group before starting manually."))return;
+    if(plan.runtime_dependencies&&!confirm("Reconnect archived host runtime dependencies, including any Docker socket (host-level control) or read-only kernel modules?"))return;
+    const job=await api("/api/restores/group-start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,runtime_confirmed:!!plan.runtime_dependencies})});
+    trackedBackupId=job.id;
+    backupSeenActive.add(job.id);
+    await loadBackupHistory();
+  }catch(e){flash(e.message,"bad");}
+}

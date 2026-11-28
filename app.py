@@ -4234,7 +4234,7 @@ def start_backup(payload):
 
 
 # Local in-place restore: existing container and matching bind mounts only.
-def validate_recreate_config(info, manifest, folder, client):
+def validate_recreate_config(info, manifest, folder, client, group_provider=False):
     name=manifest["container_name"]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",name) or str(info.get("Name","")).lstrip("/")!=name:
         raise AppError("Invalid archived container name",409)
@@ -4242,7 +4242,8 @@ def validate_recreate_config(info, manifest, folder, client):
     if not IMAGE_ID_RE.fullmatch(image) or info.get("Image")!=image:
         raise AppError("Invalid archived image ID",409)
     host=info.get("HostConfig") or {}
-    if host.get("NetworkMode","bridge") not in {"bridge","default","host","none"} or len((info.get("NetworkSettings") or {}).get("Networks") or {})>1:
+    mode=host.get("NetworkMode","bridge")
+    if (mode not in {"bridge","default","host","none"} and not (group_provider and mode.startswith("container:"))) or len((info.get("NetworkSettings") or {}).get("Networks") or {})>1:
         raise AppError("Only standard single-network containers can be recreated in this beta",409)
     if host.get("VolumesFrom") or host.get("Links") or host.get("AutoRemove") or host.get("Mounts") or host.get("Devices") or host.get("DeviceRequests"):
         raise AppError("Archived container uses unsupported runtime dependencies",409)
@@ -4324,7 +4325,7 @@ def validate_restore_volume(client,name,source):
     return local
 
 
-def restore_plan(payload):
+def restore_plan(payload, group_provider=False):
     matches = [v for v in backup_catalog(str(payload.get("root") or "")) if v["id"] == payload.get("id") and v["path"] == payload.get("path")]
     if len(matches) != 1:
         raise AppError("Backup version not found",404)
@@ -4344,13 +4345,13 @@ def restore_plan(payload):
     info["_restore_recreate"] = recreate
     info["_restore_cross_server"] = cross_server
     if recreate:
-        validate_recreate_config(info, manifest, folder, client)
+        validate_recreate_config(info, manifest, folder, client, group_provider)
     if is_self_container(cid) or agent_inspect(info):
         raise AppError("Cannot restore the agent",409)
     if info.get("Image") != manifest.get("image_id"):
         raise AppError("Current image differs from backup image; use the original image before restoring",409)
-    if ((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project") or str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:"):
-        raise AppError("Dependency-managed containers are not supported",409)
+    if ((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project") or (str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:") and not group_provider):
+        raise AppError("Dependency-managed containers require group recovery",409)
     current = {(m.get("Source"),m.get("Destination"),m.get("Type"),m.get("Name") if m.get("Type")=="volume" else None) for m in info.get("Mounts",[])}
     items=[]
     seen=set()
@@ -4376,7 +4377,7 @@ def restore_plan(payload):
         if paths_overlap(local,folder) or any(paths_overlap(local,host_to_local(x["source"])) for x in items):
             raise AppError("Overlapping restore storage",409)
         items.append({"source":source,"archive":m["archive"],"existed":local.exists(),"volume":volume})
-    if not items:
+    if not items and not group_provider:
         raise AppError("No restorable storage mounts",409)
     for other in client.containers():
         if other["Id"]==cid:
@@ -4607,6 +4608,155 @@ def restore_worker(job,payload):
         backup_save(job)
         if lock:
             lock.close()
+
+
+def group_restore_order(manifests):
+    by_id={m["container_id"]:m for m in manifests}
+    if len(by_id)!=len(manifests) or len({m["container_name"] for m in manifests})!=len(manifests):
+        raise AppError("Duplicate group member",409)
+    ordered=[]
+    visiting=set()
+    visited=set()
+    def visit(cid):
+        if cid not in by_id or cid in visiting:
+            raise AppError("Missing or circular group dependency",409)
+        if cid in visited:
+            return
+        visiting.add(cid)
+        provider=by_id[cid].get("network_provider")
+        if provider:
+            visit(provider)
+        visiting.remove(cid)
+        visited.add(cid)
+        ordered.append(cid)
+    for cid in sorted(by_id):
+        visit(cid)
+    return ordered
+
+
+def plan_group_restore(payload):
+    catalog=backup_catalog(str(payload.get("root") or ""))
+    chosen=[v for v in catalog if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+    if len(chosen)!=1:
+        raise AppError("Backup version not found",404)
+    first=chosen[0]
+    folder=host_to_local(first["path"])
+    group=safe_backup_child(safe_backup_child(folder.parent.parent,"_backup_groups"),folder.name+".json")
+    data=json.loads(group.read_text())
+    if data.get("format")!="vfe-backup-group" or data.get("group_id")!=first["group_id"]:
+        raise AppError("Invalid group manifest",409)
+    versions=data.get("versions",[])
+    if not isinstance(versions,list) or not 2<=len(versions)<=100:
+        raise AppError("Group restore requires a complete multi-container backup",409)
+    members={}
+    storage=[]
+    for v in versions:
+        matches=[x for x in catalog if x["id"]==v["id"] and x["path"]==v["path"] and x["group_id"]==first["group_id"] and x["server_id"]==first["server_id"]]
+        if len(matches)!=1:
+            raise AppError("Group backup member missing",409)
+        v=matches[0]
+        path=host_to_local(v["path"])
+        if path.parent.parent!=folder.parent.parent or path.name!=folder.name:
+            raise AppError("Group backup paths differ",409)
+        m=verify_backup_folder(path)
+        provider=m.get("network_provider")
+        _,_,info,items=restore_plan({"root":payload["root"],"id":v["id"],"path":v["path"]},group_provider=bool(provider))
+        if not info["_restore_recreate"]:
+            raise AppError("Group recovery requires all container names to be unused",409)
+        mode=str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        if bool(provider)!=mode.startswith("container:"):
+            raise AppError("Network dependency metadata missing or inconsistent",409)
+        for item in items:
+            local=host_to_local(item["source"])
+            if local.exists():
+                raise AppError("Group recovery requires unused bind directories: "+item["source"],409)
+            if item.get("volume") or any(paths_overlap(local,p) for p in storage):
+                raise AppError("Group recovery requires independent bind storage",409)
+            storage.append(local)
+        if m["container_id"] in members:
+            raise AppError("Duplicate group member",409)
+        members[m["container_id"]]=(m,path,info,items)
+    order=group_restore_order([x[0] for x in members.values()])
+    return [members[cid] for cid in order]
+
+
+def group_restore_worker(job,payload):
+    import fcntl
+    lock=None
+    try:
+        lock=open("/host/var/lock/backup-unraid.lock","a")
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        job["status"]="running"
+        backup_progress(job,"preflight","Verifying complete group")
+        members=plan_group_restore(payload)
+        client=DockerClient()
+        # All images and archives are staged before creating any container.
+        staged=[]
+        for index,(m,folder,info,items) in enumerate(members):
+            backup_progress(job,"staging","Preparing "+m["container_name"],index,len(members))
+            recreate_image(client,m,folder)
+            for item in items:
+                local=host_to_local(item["source"])
+                local.parent.mkdir(parents=True,exist_ok=True)
+                stage=local.parent/(".vfe-restore-group-"+job["id"]+"-"+str(len(staged)))
+                stage.mkdir(mode=0o700)
+                entry={"source":item["source"],"stage":str(stage),"installed":False}
+                staged.append(entry)
+                job["group_storage"]=staged
+                backup_save(job)
+                archive=folder
+                for part in Path(item["archive"]).parts:
+                    archive=safe_backup_child(archive,part)
+                extract_restore_archive(archive,stage,local.name)
+        for entry in staged:
+            local=host_to_local(entry["source"])
+            if local.exists():
+                raise AppError("Destination storage became occupied",409)
+            entry["installing"]=True
+            backup_save(job)
+            (Path(entry["stage"])/local.name).rename(local)
+            entry["installed"]=True
+            backup_save(job)
+        new_ids={}
+        for index,(m,folder,info,items) in enumerate(members):
+            backup_progress(job,"recreating","Creating stopped "+m["container_name"],index,len(members))
+            if find_container_by_name(m["container_name"]):
+                raise AppError("Container name became occupied",409)
+            config=recreate_payload(info,m,job["id"])
+            if m.get("network_provider"):
+                config["HostConfig"]["NetworkMode"]="container:"+new_ids[m["network_provider"]]
+            job.setdefault("group_create_intents",[]).append(m["container_name"])
+            backup_save(job)
+            cid=client.create_container(m["container_name"],config)
+            new_ids[m["container_id"]]=cid
+            job.setdefault("group_created",[]).append({"name":m["container_name"],"id":cid})
+            backup_save(job)
+            if (client.inspect_container(cid).get("State") or {}).get("Running"):
+                raise AppError("Unexpected running group member",409)
+        job.update(status="completed",phase="completed",detail="Group recreated stopped; start provider first after fencing original source",units_done=None,units_total=None)
+    except Exception as exc:
+        # Keep all staged/installed data and ownership records on failure. Never
+        # automatically start or remove a partially created dependency group.
+        job.update(status="recovery_required" if job.get("group_storage") or job.get("group_create_intents") else "failed",phase="recovery_required" if job.get("group_storage") or job.get("group_create_intents") else "failed",error=str(exc))
+    finally:
+        backup_save(job)
+        if lock:
+            lock.close()
+
+
+def start_group_restore(payload):
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Another operation is active or requires recovery",409)
+        if payload.get("confirmed") is not True:
+            raise AppError("Group recovery requires explicit confirmation",400)
+        members=plan_group_restore(payload)
+        if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
+            raise AppError("Confirm host runtime dependencies",409)
+        job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"container_names":[m["container_name"] for m,_,_,_ in members]}
+        backup_save(job)
+        threading.Thread(target=group_restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
+        return job
 
 
 def start_restore(payload):
@@ -4892,6 +5042,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/group-plan":
+                members=plan_group_restore(payload)
+                self._json(200,{"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
+            elif path == "/api/restores/group-start":
+                self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
                 self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
