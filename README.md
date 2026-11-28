@@ -72,3 +72,7 @@ The stable image tag is `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2`. 
 ## 0.0.3-beta.1 backup foundation
 
 Experimental local backups, gzip archives, SHA-256 verification, optional exact image capture, private manifests, and backup history. Requires the shared host /var/lock bind from the new beta template. Stop production migrator and other backup schedules before testing. Remote storage, restore, retention, scheduling, Compose/VPN dependency groups, and legacy archive compatibility are not enabled yet. Failed partial archives are retained for diagnosis. Do not rely on this beta as your only backup.
+
+### Dated per-container backups (0.0.3-beta.1 revision)
+
+New archives use `<backup root>/<source server>/<container>/<UTC YYYY-MM-DD_HH-MM-SS>_<short job id>/`. Each version has a manifest, checksums, container metadata, network blueprint, optional XML and image, and categorized mount archives. Shared exact source paths within a container are archived once; cross-container deduplication is deferred. Group JSON references versions without duplicating them. Backup history discovers schema-2 directories at a selected root and supports search, checksum verification and guarded single-version deletion. Multi-container group deletion, legacy schema-1 import, remote storage, retention, pinning and restore are not enabled. Checksums detect accidental corruption, not malicious modifications. Never expose backup directories publicly.

@@ -17,3 +17,25 @@ class BackupTests(unittest.TestCase):
             m.backup_save({"id":"test","status":"recovery_required","created_at":"now"})
             self.assertTrue(m.backup_active())
             self.assertTrue(m.active_source_job())
+
+    def test_folder_components(self):
+        self.assertEqual(m.backup_component("Tower4"),"Tower4")
+        self.assertNotIn("/",m.backup_component("../escape"))
+    def test_verify_detects_corruption(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            (p/"container.json").write_text("{}")
+            manifest={"format":"vfe-docker-backup","schema":2,"files":[{"name":"container.json","bytes":2,"sha256":m.backup_digest(p/"container.json")}],"mounts":[]}
+            (p/"manifest.json").write_text(json.dumps(manifest))
+            self.assertEqual(m.verify_backup_folder(p)["schema"],2)
+            (p/"container.json").write_text("xx")
+            with self.assertRaises(m.AppError):
+                m.verify_backup_folder(p)
+    def test_manifest_traversal_rejected(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            (p/"manifest.json").write_text(json.dumps({"format":"vfe-docker-backup","schema":2,"files":[{"name":"../escape","bytes":0,"sha256":""}]}))
+            with self.assertRaises(m.AppError):
+                m.verify_backup_folder(p)

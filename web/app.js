@@ -976,6 +976,7 @@ async function loadBackupContainers(){
   }catch(e){flash(e.message,"bad");}
 }
 async function loadBackupHistory(){
+  await loadBackupCatalog();
   try{
     const result=await api("/api/backups");
     $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml(j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml(j.archive_path||j.error||"")+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
@@ -988,6 +989,43 @@ $("backupStart").onclick=async()=>{
   if(!confirm("Stop selected containers temporarily and create a private backup archive?"))return;
   try{
     await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:localServer()?.server_id})});
+    $("backupCatalogRoot").value=$("backupPath").value;
     showView("backup-history");
   }catch(e){flash(e.message,"bad");}
 };
+
+let catalogVersions=[];
+let catalogVerified=new Map();
+async function loadBackupCatalog(){
+  try{
+    const result=await api("/api/backups/catalog?root="+encodeURIComponent($("backupCatalogRoot").value.trim()));
+    catalogVersions=result.versions||[];
+    renderBackupCatalog();
+  }catch(e){$("backupCatalog").textContent=e.message;}
+}
+function renderBackupCatalog(){
+  const q=$("backupSearch").value.toLowerCase(), groups=new Map();
+  for(const v of catalogVersions){
+    if(![v.container_name,v.server_name,v.image].join(" ").toLowerCase().includes(q))continue;
+    const key=JSON.stringify([v.server_id,v.container_name]);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(v);
+  }
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(v.created_at)+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml(catalogVerified.get(v.id)||"Not reverified")+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  qsa(".backup-verify").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"verify"));
+  qsa(".backup-delete").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"delete"));
+}
+async function backupCatalogAction(id,action){
+  const version=catalogVersions.find(v=>v.id===id);
+  if(!version)return;
+  if(action==="delete"&&!confirm("Permanently delete this backup version and its archives?"))return;
+  try{
+    const result=await api("/api/backups/catalog/action",{method:"POST",body:JSON.stringify({root:$("backupCatalogRoot").value.trim(),id,path:version.path,action,confirmed:action==="delete"})});
+    if(action==="verify")catalogVerified.set(id,"Verified");
+    else catalogVerified.delete(id);
+    flash(action==="verify"?"Backup checksum verification passed":"Backup version deleted");
+    await loadBackupCatalog();
+  }catch(e){if(action==="verify"){catalogVerified.set(id,"Verification failed");renderBackupCatalog();}flash(e.message,"bad");}
+}
+$("backupDiscover").onclick=loadBackupCatalog;
+$("backupSearch").oninput=renderBackupCatalog;

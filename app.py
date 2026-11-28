@@ -897,7 +897,7 @@ def host_to_local(path: str) -> Path:
     parts = Path(normalized).parts
     if len(parts) <= 3 and len(parts) > 1 and parts[1] == "mnt":
         raise AppError("Refusing to migrate a whole Unraid disk or storage root", 409)
-    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
+    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta", "vfe-docker-unraid-migrator-v003-beta"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
         raise AppError("Refusing to migrate protected agent data", 409)
     if len(parts) == 4 and parts[1] == "mnt" and parts[-1] == "appdata":
         raise AppError("Refusing to migrate the entire appdata share", 409)
@@ -3459,6 +3459,145 @@ def backup_recover_runtime(job):
     return errors
 
 
+def backup_component(value):
+    value = str(value)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",value) or value in {".",".."}:
+        return safe_name(value)[:100] + "-" + hashlib.sha256(value.encode()).hexdigest()[:10]
+    return value
+
+
+def safe_backup_child(parent, name):
+    if not isinstance(name,str) or Path(name).name != name or name in {".",".."}:
+        raise AppError("Invalid backup component",400)
+    result = parent / name
+    if result.is_symlink():
+        raise AppError("Symlinked backup paths are forbidden",409)
+    return result
+
+
+def backup_server_dir(root, server):
+    # Keep the visible server name, but distinguish renamed or duplicate servers by identity.
+    name = backup_component(server["server_name"])
+    for candidate in (name, name+"-"+hashlib.sha256(server["server_id"].encode()).hexdigest()[:10]):
+        path = safe_backup_child(root,candidate)
+        path.mkdir(mode=0o700,exist_ok=True)
+        marker = safe_backup_child(path,".vfe-server.json")
+        if marker.exists():
+            if json.loads(marker.read_text()).get("server_id") == server["server_id"]:
+                return path
+            continue
+        if any(path.iterdir()):
+            continue
+        atomic_write_json(marker,{"server_id":server["server_id"],"server_name":server["server_name"]})
+        return path
+    raise AppError("Backup server folder identity conflict",409)
+
+
+def verify_backup_folder(folder):
+    marker = safe_backup_child(folder,"manifest.json")
+    manifest = json.loads(marker.read_text())
+    if manifest.get("format") != "vfe-docker-backup" or manifest.get("schema") != 2:
+        raise AppError("Unsupported backup manifest",409)
+    files = manifest.get("files")
+    if not isinstance(files,list) or not files:
+        raise AppError("Empty backup manifest",409)
+    names = set()
+    for item in files:
+        relative = Path(item["name"])
+        if relative.is_absolute() or ".." in relative.parts or str(relative) in names:
+            raise AppError("Unsafe archive path",409)
+        names.add(str(relative))
+        file = folder
+        for part in relative.parts:
+            file = safe_backup_child(file,part)
+        if not file.is_file() or file.stat().st_size != item["bytes"] or backup_digest(file) != item["sha256"]:
+            raise AppError("Backup verification failed: "+str(relative),409)
+    if "container.json" not in names:
+        raise AppError("Container metadata missing",409)
+    for mount in manifest.get("mounts",[]):
+        if mount.get("archive") not in names:
+            raise AppError("Mount archive missing",409)
+    if manifest.get("image_archive") and manifest["image_archive"] not in names:
+        raise AppError("Image archive missing",409)
+    return manifest
+
+
+def backup_catalog(path):
+    root = host_to_local(path)
+    if not path.startswith("/mnt/") or not root.is_dir():
+        return []
+    result = []
+    for server in root.iterdir():
+        if server.is_symlink() or not server.is_dir() or server.name.startswith("."):
+            continue
+        marker = server / ".vfe-server.json"
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        for container in server.iterdir():
+            if container.is_symlink() or not container.is_dir() or container.name.startswith(("_",".")):
+                continue
+            for version in container.iterdir():
+                if version.is_symlink() or not version.is_dir() or not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}",version.name):
+                    continue
+                manifest_file = version / "manifest.json"
+                if manifest_file.is_symlink() or not manifest_file.is_file():
+                    continue
+                try:
+                    m=json.loads(manifest_file.read_text())
+                    if m.get("format")!="vfe-docker-backup" or m.get("schema")!=2:
+                        continue
+                    result.append({"id":m["backup_id"],"group_id":m["group_id"],"server_id":m["server_id"],"server_name":m["server_name"],"container_name":m["container_name"],"image":m.get("image"),"created_at":m["created_at"],"path":destination_host_path(version),"bytes":sum(int(x["bytes"]) for x in m["files"])})
+                except (OSError,ValueError,KeyError,TypeError):
+                    continue
+    return sorted(result,key=lambda x:x["created_at"],reverse=True)
+
+
+def backup_catalog_action(payload):
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Another operation is active or requires recovery",409)
+        action=payload.get("action")
+        if action not in {"verify","delete"}:
+            raise AppError("Invalid backup action",400)
+        root=str(payload.get("root") or "")
+        matches=[v for v in backup_catalog(root) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+        if len(matches)!=1:
+            raise AppError("Backup version not found",404)
+        version=matches[0]
+        folder=host_to_local(version["path"])
+        if action=="verify":
+            verify_backup_folder(folder)
+            return {"ok":True,"status":"verified"}
+        if payload.get("confirmed") is not True:
+            raise AppError("Deletion requires confirmation",400)
+        if any(job.get("status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
+            raise AppError("Incomplete backup group is protected",409)
+        # Group references must never silently become invalid.
+        group=folder.parent.parent / "_backup_groups" / (folder.name+".json")
+        if group.is_symlink():
+            raise AppError("Unsafe group manifest",409)
+        if group.is_file():
+            data=json.loads(group.read_text())
+            if len(data.get("versions",[]))>1:
+                raise AppError("This backup belongs to a multi-container group; individual deletion is blocked in this beta",409)
+        # Remove only recognized backup contents; reject unexpected files or nested mounts.
+        m=verify_backup_folder(folder)
+        expected={x["name"] for x in m["files"]}|{"manifest.json","checksums.sha256"}
+        actual=set()
+        for file in folder.rglob("*"):
+            if file.is_symlink():
+                raise AppError("Unexpected symlink in backup folder",409)
+            if file.is_file():
+                actual.add(str(file.relative_to(folder)))
+        if actual!=expected:
+            raise AppError("Unexpected files in backup folder; refusing deletion",409)
+        assert_no_nested_mounts(folder)
+        shutil.rmtree(folder)
+        if group.is_file():
+            group.unlink()
+        return {"ok":True,"status":"deleted"}
+
+
 def backup_worker(job, payload):
     import fcntl
     lock = None
@@ -3468,9 +3607,12 @@ def backup_worker(job, payload):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         root, plans = backup_plan(payload)
         root.mkdir(parents=True, exist_ok=True)
-        stage = root / (".vfe-backup-" + job["id"] + ".partial")
+        server = load_state()
+        server_dir = backup_server_dir(root, server)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S") + "_" + job["id"][:8]
+        stage = server_dir / (".partial-" + job["id"])
         stage.mkdir(mode=0o700)
-        job.update(status="running", phase="stopping", runtime=[])
+        job.update(status="running", phase="stopping", runtime=[], source_server=server["server_name"], backup_root=destination_host_path(root), versions=[])
         backup_save(job)
         client = DockerClient()
         for p in plans:
@@ -3483,49 +3625,70 @@ def backup_worker(job, payload):
                 raise AppError("Backup source did not stop", 409)
         job["phase"] = "archiving"
         backup_save(job)
-        manifest = {"schema":1,"format":"vfe-docker-backup","created_at":utc_now(),"containers":[],"archives":[]}
-        seen = {}
-        for i,p in enumerate(plans):
-            meta = stage / f"container-{i}.json"
-            atomic_write_json(meta, p["inspect"])
-            os.chmod(meta,0o600)
+        versions = []
+        for p in plans:
+            component = backup_component(p["name"])
+            folder = stage / component
+            folder.mkdir(mode=0o700)
+            atomic_write_json(folder / "container.json", p["inspect"])
             name, xml = find_saved_template(p["name"])
             if xml:
-                (stage / f"container-{i}.xml").write_text(xml, encoding="utf-8")
-            entry = {"name":p["name"],"metadata":meta.name,"running":p["running"],"mounts":[]}
+                (folder / ("my-" + component + ".xml")).write_text(xml, encoding="utf-8")
+            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"files":[]}
+            seen = {}
             for m in p["mounts"]:
                 source = m["source"]
                 if source not in seen:
                     local = host_to_local(source)
                     assert_no_nested_mounts(local)
-                    archive = stage / f"storage-{len(seen)}.tar.gz"
+                    category = "volumes" if m["type"] == "volume" else "appdata" if "/appdata/" in source else "external-mounts"
+                    sub = folder / category
+                    sub.mkdir(mode=0o700, exist_ok=True)
+                    archive = sub / (backup_component(local.name) + "-" + str(len(seen)+1) + ".tar.gz")
                     subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-czf",str(archive),"-C",str(local.parent),"--",local.name],check=True,timeout=TRANSFER_TIMEOUT)
-                    seen[source] = archive.name
-                entry["mounts"].append({**m,"archive":seen[source]})
+                    seen[source] = str(archive.relative_to(folder))
+                manifest["mounts"].append({**m,"archive":seen[source]})
             if payload.get("exact_images"):
                 image = str(p["inspect"].get("Image") or "")
                 if not IMAGE_ID_RE.fullmatch(image):
                     raise AppError("Invalid source image identity",409)
-                archive = stage / f"image-{i}.tar"
+                archive = folder / (component + "-image.tar")
                 subprocess.run(["docker","image","save","-o",str(archive),image],check=True,timeout=TRANSFER_TIMEOUT)
-                entry["image_archive"] = archive.name
-            manifest["containers"].append(entry)
+                manifest["image_archive"] = archive.name
+            atomic_write_json(folder / "networks.json", network_blueprint(client, p["inspect"]))
+            (folder / "backup.log").write_text("Archive capture completed; SHA-256 verification follows.\n",encoding="utf-8")
+            for file in sorted(folder.rglob("*")):
+                if file.is_file():
+                    os.chmod(file,0o600)
+                    manifest["files"].append({"name":str(file.relative_to(folder)),"sha256":backup_digest(file),"bytes":file.stat().st_size})
+            atomic_write_json(folder / "manifest.json", manifest)
+            (folder / "checksums.sha256").write_text("".join(x["sha256"]+"  "+x["name"]+"\n" for x in manifest["files"]),encoding="utf-8")
+            verify_backup_folder(folder)
+            parent = safe_backup_child(server_dir, component)
+            parent.mkdir(mode=0o700,exist_ok=True)
+            final = safe_backup_child(parent, stamp)
+            if final.exists():
+                raise AppError("Backup version already exists",409)
+            versions.append((folder,final,manifest))
         job["phase"] = "verifying"
         backup_save(job)
-        for file in sorted(stage.iterdir()):
-            manifest["archives"].append({"name":file.name,"sha256":backup_digest(file),"bytes":file.stat().st_size})
-        atomic_write_json(stage / "manifest.json", manifest)
-        for item in manifest["archives"]:
-            if backup_digest(stage / item["name"]) != item["sha256"]:
-                raise AppError("Backup checksum mismatch",500)
         errors = backup_recover_runtime(job)
         if errors:
             raise AppError("Source runtime recovery failed: " + "; ".join(errors),500)
         job["runtime"] = []
         backup_save(job)
-        final = root / ("vfe-backup-" + job["id"])
-        stage.rename(final)
-        job.update(status="completed",phase="completed",archive_path=destination_host_path(final),bytes=sum(x["bytes"] for x in manifest["archives"]))
+        group = safe_backup_child(server_dir, "_backup_groups")
+        group.mkdir(mode=0o700,exist_ok=True)
+        group_file = safe_backup_child(group, stamp+".json")
+        if group_file.exists():
+            raise AppError("Backup group already exists",409)
+        for folder,final,manifest in versions:
+            folder.rename(final)
+            job["versions"].append({"id":manifest["backup_id"],"container_name":manifest["container_name"],"server_name":server["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in manifest["files"])})
+            backup_save(job)
+        atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"]})
+        stage.rmdir()
+        job.update(status="completed",phase="completed",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
     except Exception as exc:
         errors = backup_recover_runtime(job)
         job.update(status="recovery_required" if errors else "failed",phase="failed",error=str(exc),recovery_errors=errors)
@@ -3690,6 +3853,9 @@ class Handler(BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(parsed.query)
                 server_id = (query.get("server_id") or [load_state()["server_id"]])[0]
                 self._json(200, get_server_images(server_id))
+            elif path == "/api/backups/catalog":
+                query=urllib.parse.parse_qs(parsed.query)
+                self._json(200,{"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
             elif path == "/api/backups":
                 self._json(200, {"jobs": backup_records()})
             elif path == "/api/jobs":
@@ -3808,6 +3974,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, delete_history_jobs(payload.get("category"), payload.get("job_ids")))
             elif path == "/api/jobs/clear-logs":
                 raise AppError("Use the new status-specific history deletion controls", 409)
+            elif path == "/api/backups/catalog/action":
+                self._json(200,backup_catalog_action(payload))
             elif path == "/api/backups/start":
                 self._json(202, start_backup(payload))
             elif path == "/api/image/check":
