@@ -291,3 +291,21 @@ class BackupTests(unittest.TestCase):
         for bad in ({**payload,"replace_container_id":"other"},{**payload,"replace_confirmation":""},{**payload,"existing_storage_policy":"delete"}):
             with self.assertRaises(m.AppError):
                 m.require_restore_storage_approval(bad,info,items)
+
+    def test_permanent_replace_requires_second_confirmation(self):
+        info={"_restore_replace_id":"old"}
+        items=[{"source":"/mnt/user/appdata/demo","existed":True}]
+        payload={"replace_container_id":"old","replace_confirmation":"REPLACE CONTAINER","preserve_existing_paths":["/mnt/user/appdata/demo"],"permanent_replace":True}
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,info,items)
+        payload["permanent_confirmation"]="DELETE PREVIOUS CONTAINER"
+        m.require_restore_storage_approval(payload,info,items)
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,{},items)
+    def test_permanent_cleanup_refuses_running_previous_container(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_container.return_value={"Name":"/saved","State":{"Running":True}}
+        with self.assertRaises(m.AppError):
+            m.permanent_replacement_cleanup({"replacement_old":{"id":"old","saved_name":"saved"}},client)
+        client.remove_container.assert_not_called()

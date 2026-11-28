@@ -144,3 +144,7 @@ Restore as new now opens a configuration dialog for editable bind destinations a
 ### Transactional container replacement preview
 
 Replace container restores archived image/configuration into the original name while stopping and renaming the existing standalone bridge container. Matching bind mappings are required; previous appdata and original container are retained. Typed REPLACE CONTAINER confirmation binds approval to the original ID. Replacement remains stopped with restart disabled; original must not be started against restored paths. Existing XML retained. Failures attempt to restore original name, data and runtime. Permanent deletion of the preserved container is deliberately deferred until live validation. No named volumes or dependency groups. Test only on disposable containers.
+
+### Permanent replacement preview
+
+Delete and replace requires REPLACE CONTAINER and DELETE PREVIOUS CONTAINER confirmations. The original container and data remain intact until the replacement is created stopped; then the journal is committed before cleanup. The old container is removed without deleting Docker volumes and approved previous bind-directory contents are removed using existing ownership checks. A cleanup exception never triggers rollback after deletion begins. The replacement is not runtime-health-tested; use preservation for important workloads. Existing XML is retained. Live testing required.

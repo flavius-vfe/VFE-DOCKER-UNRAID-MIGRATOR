@@ -1061,9 +1061,10 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="secondary backup-alternate" data-id="'+escapeHtml(v.id)+'">Restore as new</button><button class="secondary backup-replace" data-id="'+escapeHtml(v.id)+'">Replace container</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="secondary backup-alternate" data-id="'+escapeHtml(v.id)+'">Restore as new</button><button class="danger backup-permanent-replace" data-id="'+escapeHtml(v.id)+'">Delete and replace</button><button class="secondary backup-replace" data-id="'+escapeHtml(v.id)+'">Replace container</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
   qsa(".backup-group-restore").forEach(b=>b.onclick=()=>restoreBackupGroup(b.dataset.id));
   qsa(".backup-alternate").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,true));
+  qsa(".backup-permanent-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true,true));
   qsa(".backup-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true));
   qsa(".backup-restore").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id));
   qsa(".backup-pin").forEach(b=>b.onclick=()=>{const v=catalogVersions.find(x=>x.id===b.dataset.id);if(v)backupCatalogAction(v.id,v.pinned?"unpin":"pin");});
@@ -1085,11 +1086,12 @@ async function backupCatalogAction(id,action){
 $("backupDiscover").onclick=loadBackupCatalog;
 $("backupSearch").oninput=renderBackupCatalog;
 
-async function restoreBackupVersion(id,alternate=false,replace=false){
+async function restoreBackupVersion(id,alternate=false,replace=false,permanent=false){
   const v=catalogVersions.find(x=>x.id===id);
   if(!v)return;
   const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
   if(replace)payload.replace_container=true;
+  if(permanent)payload.permanent_replace=true;
   if(alternate){const name=prompt("New container name",v.container_name+"-recovered");if(!name)return;payload.alternate_name=name.trim();}
   try{
     let plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
@@ -1104,6 +1106,11 @@ async function restoreBackupVersion(id,alternate=false,replace=false){
       const phrase=prompt("Replace "+plan.container+" with archived configuration? The existing container will be stopped and renamed, its data preserved separately, and the replacement left stopped. The old container must never be started against the restored paths. Type REPLACE CONTAINER to approve.");
       if(phrase!=="REPLACE CONTAINER")return;
       payload.replace_container_id=plan.replace_id;payload.replace_confirmation=phrase;
+      if(permanent){
+        const extra=prompt("PERMANENT REPLACEMENT: "+plan.container+" and the previous contents of these directories will be permanently removed after the replacement is created stopped: "+(plan.existing_paths||[]).join(", ")+". The replacement will NOT be runtime-health-tested. The selected backup archive is retained, but the previous container writable layer and appdata cannot be recovered through this job. Type DELETE PREVIOUS CONTAINER to confirm.");
+        if(extra!=="DELETE PREVIOUS CONTAINER")return;
+        payload.permanent_confirmation=extra;
+      }
     }
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
     if(plan.existing_container_id&&!confirm("A destination container named "+plan.container+" already exists. Restore data into this existing container? Its current Docker configuration and image will be retained, its current appdata preserved, and it will remain stopped with restart disabled after recovery. Cancel to leave it untouched."))return;

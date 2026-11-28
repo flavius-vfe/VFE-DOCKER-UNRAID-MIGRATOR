@@ -4332,7 +4332,11 @@ def require_restore_storage_approval(payload,info,items):
         required=sorted(x["source"] for x in items if x["existed"])
         if payload.get("preserve_existing_paths")!=required or payload.get("existing_storage_policy","preserve")!="preserve":
             raise AppError("Replacement requires preservation of all existing storage",409)
+        if payload.get("permanent_replace") is True and payload.get("permanent_confirmation")!="DELETE PREVIOUS CONTAINER":
+            raise AppError("Permanent replacement requires additional typed confirmation",409)
         return
+    if payload.get("permanent_replace"):
+        raise AppError("Permanent replacement requires an eligible existing container",409)
     if not info.get("_restore_cross_server"):
         if payload.get("existing_storage_policy","preserve")!="preserve":
             raise AppError("Deletion is only supported for missing cross-server containers",409)
@@ -4688,6 +4692,34 @@ def purge_restore_originals(job,client):
     return errors
 
 
+def permanent_replacement_cleanup(job,client):
+    old=job["replacement_old"]
+    current=client.inspect_container(old["id"])
+    if str(current.get("Name") or "").lstrip("/")!=old["saved_name"] or (current.get("State") or {}).get("Running"):
+        raise AppError("Preserved container changed; refusing deletion",409)
+    if ((current.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")!="no":
+        raise AppError("Preserved container restart policy changed",409)
+    new=client.inspect_container(job["created_container"])
+    if str(new.get("Name") or "").lstrip("/")!=old["name"] or ((new.get("Config") or {}).get("Labels") or {}).get("vfe.restore.job")!=job["id"] or (new.get("State") or {}).get("Running"):
+        raise AppError("Replacement identity or stopped state changed",409)
+    for c in client.containers():
+        if c["Id"]==old["id"]:
+            continue
+        info=client.inspect_container(c["Id"])
+        mode=str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        ref=mode.split(":",1)[1].lstrip("/") if mode.startswith("container:") else ""
+        if ref and (ref==old["saved_name"] or old["id"].startswith(ref)):
+            raise AppError("Another container depends on preserved container",409)
+    job["old_removal_started"]=True
+    backup_save(job)
+    client.remove_container(old["id"])
+    if find_container_by_name(old["saved_name"]):
+        raise AppError("Removal of previous container not confirmed",409)
+    job["old_removed"]=True
+    backup_save(job)
+    return purge_restore_originals(job,client)
+
+
 def restore_worker(job,payload):
     import fcntl
     lock=None
@@ -4828,7 +4860,15 @@ def restore_worker(job,payload):
             job["recovery_note"]="Alternate container created stopped with selected port mappings (if any). Original container and data unchanged. Verify host port availability and dependencies before startup. No Unraid XML generated."
         job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
         job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
-        if cross_server and payload.get("existing_storage_policy")=="delete":
+        if replace_id and payload.get("permanent_replace") is True:
+            job.update(status="running",phase="cleanup",detail="Replacement committed; removing approved previous container and data",restore_committed=True)
+            backup_save(job)
+            errors=permanent_replacement_cleanup(job,client)
+            job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"] and not e.get("deleted")]
+            job["deleted_original_paths"]=[e["source"] for e in job["restore_entries"] if e.get("deleted")]
+            job["recovery_note"]="Previous container removed. Replacement remains stopped; verify configuration and fence original source before startup. Existing Unraid XML retained."
+            job.update(status="completed",phase="completed",detail="Permanent replacement completed" if not errors else "Replacement completed; original data cleanup incomplete",cleanup_errors=errors)
+        elif cross_server and payload.get("existing_storage_policy")=="delete":
             job.update(status="running",phase="cleanup",detail="Restore committed; deleting approved original directories",restore_committed=True)
             backup_save(job)
             errors=purge_restore_originals(job,client)
