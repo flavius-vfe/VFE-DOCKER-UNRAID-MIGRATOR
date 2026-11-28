@@ -436,3 +436,22 @@ class BackupTests(unittest.TestCase):
     def test_verify_recreated_config_detects_environment_mismatch(self):
         with self.assertRaises(m.AppError):
             m.verify_recreated_config({"Config":{"Env":["TOKEN=expected"]}},{"Config":{"Env":["TOKEN=other"]}})
+
+    def test_configuration_report_does_not_expose_values(self):
+        info={"Config":{"Env":["TOKEN=private"]},"HostConfig":{"NetworkMode":"bridge"}}
+        observed={"Name":"/demo","Image":"exact","Config":{"Env":["TOKEN=wrong"]},"HostConfig":{"NetworkMode":"bridge"}}
+        report=m.restored_configuration_report(info,observed,{"image_id":"exact"},"demo")
+        self.assertEqual(report["checks"]["Environment values"],"mismatch")
+        self.assertEqual(report["checks"]["Exact image"],"matched")
+        self.assertNotIn("private",str(report))
+        self.assertNotIn("wrong",str(report))
+        with patch.object(m,"backup_save"):
+            with self.assertRaises(m.AppError):
+                m.record_restored_configuration({},report)
+
+    def test_configuration_report_checks_mount_access_and_group_network(self):
+        info={"Mounts":[{"Type":"bind","Source":"/mnt/demo","Destination":"/data","Mode":"ro","RW":False}],"HostConfig":{"NetworkMode":"container:old"}}
+        observed={"Name":"/demo","Image":"exact","Mounts":[{"Type":"bind","Source":"/mnt/demo","Destination":"/data","Mode":"rw","RW":True}],"HostConfig":{"NetworkMode":"container:new"}}
+        report=m.restored_configuration_report(info,observed,{"image_id":"exact"},"demo","container:new")
+        self.assertEqual(report["checks"]["Network mode"],"matched")
+        self.assertEqual(report["checks"]["Mount mappings and access"],"mismatch")

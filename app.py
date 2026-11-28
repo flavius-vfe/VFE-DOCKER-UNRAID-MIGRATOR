@@ -5228,6 +5228,7 @@ def restore_worker(job,payload):
             actual_mounts={(m.get("Source"),m.get("Destination")) for m in observed.get("Mounts",[])}
             if not expected_mounts<=actual_mounts:
                 raise AppError("Created container is missing expected mount mappings",409)
+            record_restored_configuration(job,restored_configuration_report(info,observed,manifest,target_name))
             verify_recreated_config(info,observed)
             job["configuration_note"]="Exact image, expected mounts, environment values, published ports and resource limits verified"
             backup_save(job)
@@ -5251,7 +5252,7 @@ def restore_worker(job,payload):
             job["recovery_note"]="Existing destination container configuration retained; restored data installed. Container remains stopped with restart disabled. Fence original source and disable Unraid autostart before startup."
         else:
             restore_runtime(job)
-        if recreate and not alternate and not replace_id and not info.get("_restore_network_id"):
+        if recreate and not alternate and not replace_id and not info.get("_restore_network_id") and not payload.get("configuration_edits") and not payload.get("restore_template_socket"):
             template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
             target=destination_template_path(manifest["container_name"])
             if template.exists() and not target.exists():
@@ -5260,7 +5261,7 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
-        if recreate and (alternate or replace_id or info.get("_restore_network_id")):
+        if recreate and (alternate or replace_id or info.get("_restore_network_id") or payload.get("configuration_edits") or payload.get("restore_template_socket")):
             backup_progress(job,"template","Regenerating Unraid template")
             job["template_note"]=install_recovered_template(job,folder,info,manifest,target_name)
         if replace_id:
@@ -5502,7 +5503,9 @@ def group_restore_worker(job,payload):
             new_ids[m["container_id"]]=cid
             job.setdefault("group_created",[]).append({"name":m["container_name"],"id":cid})
             backup_save(job)
-            if (client.inspect_container(cid).get("State") or {}).get("Running"):
+            observed=client.inspect_container(cid)
+            record_restored_configuration(job,restored_configuration_report(info,observed,m,m["container_name"],config["HostConfig"]["NetworkMode"]))
+            if (observed.get("State") or {}).get("Running"):
                 raise AppError("Unexpected running group member",409)
         job.update(status="completed",phase="completed",detail="Group recreated stopped; start provider first after fencing original source",units_done=None,units_total=None)
     except Exception as exc:
@@ -5543,6 +5546,68 @@ def start_group_restore(payload):
         backup_save(job)
         threading.Thread(target=group_restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
+
+
+def restored_configuration_report(info,observed,manifest,name,network_mode=None):
+    """Only field names and outcomes are persisted; never environment values."""
+    expected=info.get("Config") or {}
+    actual=observed.get("Config") or {}
+    host=info.get("HostConfig") or {}
+    actual_host=observed.get("HostConfig") or {}
+    def ports(h):
+        return {k:sorted((str(b.get("HostIp") or "0.0.0.0"),str(b.get("HostPort") or "")) for b in v) for k,v in (h.get("PortBindings") or {}).items() if v}
+    def env(values):
+        return dict(v.split("=",1) for v in values or [] if "=" in v)
+    def mounts(values,planned=False):
+        result=[]
+        for m in values:
+            dep=backup_runtime_dependency(m) if planned else None
+            mode=dep["restore_mode"] if dep else (m.get("Mode") or ("rw" if m.get("RW",True) else "ro"))
+            # Docker may append propagation flags; compare access separately.
+            writable="ro" not in mode.split(",")
+            result.append((m.get("Source"),m.get("Destination"),m.get("Type"),writable))
+        return set(result)
+    checks={}
+    def check(label,ok):
+        checks[label]="matched" if ok else "mismatch"
+    check("Container name",str(observed.get("Name") or "").lstrip("/")==name)
+    check("Exact image",observed.get("Image")==manifest["image_id"])
+    check("Mount mappings and access",mounts(info.get("Mounts",[]),True)<=mounts(observed.get("Mounts",[])))
+    check("Environment values",all(env(actual.get("Env")).get(k)==v for k,v in env(expected.get("Env")).items()))
+    check("Published ports",ports(host)==ports(actual_host))
+    mode=network_mode or host.get("NetworkMode","bridge")
+    observed_mode=actual_host.get("NetworkMode","bridge")
+    check("Network mode",observed_mode==mode or {observed_mode,mode}=={"default","bridge"})
+    for label,field in (("Privileged mode","Privileged"),("Read-only root filesystem","ReadonlyRootfs")):
+        check(label,bool(host.get(field))==bool(actual_host.get(field)))
+    for label,field in (("CPU shares","CpuShares"),("CPU limit","NanoCpus"),("Memory limit","Memory")):
+        check(label,(host.get(field) or 0)==(actual_host.get(field) or 0))
+    for label,field in (("User","User"),("Working directory","WorkingDir"),("Entrypoint","Entrypoint"),("Command","Cmd")):
+        if expected.get(field) is not None:
+            check(label,(expected.get(field) or "")==(actual.get(field) or ""))
+    for label,field in (("Added capabilities","CapAdd"),("Dropped capabilities","CapDrop"),("Security options","SecurityOpt")):
+        if host.get(field):
+            check(label,sorted(host[field])==sorted(actual_host.get(field) or []))
+    if info.get("_restore_network_id"):
+        endpoints=(observed.get("NetworkSettings") or {}).get("Networks") or {}
+        names={v["name"] for v in info["_restore_networks"].values()} if info.get("_restore_networks") else {host["NetworkMode"]}
+        check("Network attachments",set(endpoints)==names)
+        if info.get("_restore_ipv4"):
+            endpoint=endpoints.get(host["NetworkMode"],{})
+            check("Configured static IPv4",(endpoint.get("IPAMConfig") or {}).get("IPv4Address")==info["_restore_ipv4"])
+    check("Stopped before startup",not (observed.get("State") or {}).get("Running"))
+    check("Restart disabled before startup",((actual_host.get("RestartPolicy") or {}).get("Name") or "no")=="no")
+    return {"container":name,"checks":checks,"runtime_health":"not_tested"}
+
+
+def record_restored_configuration(job,report):
+    reports=job.setdefault("configuration_reports",[])
+    reports[:]=[r for r in reports if r["container"]!=report["container"]]
+    reports.append(report)
+    backup_save(job)
+    mismatches=[k for k,v in report["checks"].items() if v=="mismatch"]
+    if mismatches:
+        raise AppError("Recovered configuration mismatch: "+", ".join(mismatches),409)
 
 
 def verify_recreated_config(info,observed):
