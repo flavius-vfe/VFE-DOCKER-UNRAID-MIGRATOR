@@ -139,23 +139,23 @@
               <div class="image-mode-grid">
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="pull_configured">
-                  <span><strong>Pull configured source reference</strong><small>Use the repository text configured on the source container. An untagged reference is safely resolved to one <code>:latest</code> target.</small><code id="configuredSourceExample">qmcgaw/gluetun</code></span>
+                  <span><strong>Download configured image</strong><small>Use the repository text configured on the source container. An untagged reference is safely resolved to one <code>:latest</code> target.</small><code id="configuredSourceExample">qmcgaw/gluetun</code></span>
                 </label>
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="pull_latest">
-                  <span><strong>Pull source repository :latest</strong><small>Remove the current source tag and pull the <code>:latest</code> tag from the same repository.</small><code id="latestSourceExample">qmcgaw/gluetun:latest</code></span>
+                  <span><strong>Advanced: latest tag</strong><small>Remove the current source tag and pull the <code>:latest</code> tag from the same repository.</small><code id="latestSourceExample">qmcgaw/gluetun:latest</code></span>
                 </label>
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="pull_stable">
-                  <span><strong>Pull source repository :stable</strong><small>Remove the current source tag and pull the <code>:stable</code> tag from the same repository.</small><code id="stableSourceExample">qmcgaw/gluetun:stable</code></span>
+                  <span><strong>Advanced: stable tag</strong><small>Remove the current source tag and pull the <code>:stable</code> tag from the same repository.</small><code id="stableSourceExample">qmcgaw/gluetun:stable</code></span>
                 </label>
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="pull_source">
-                  <span><strong>Pull exact source tag or digest</strong><small>Download the explicit tag or digest configured on the source container.</small><code>example/app:2.4.1</code></span>
+                  <span><strong>Advanced: exact tag or digest</strong><small>Download the explicit tag or digest configured on the source container.</small><code>example/app:2.4.1</code></span>
                 </label>
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="pull_custom">
-                  <span><strong>Pull a custom tag from registry</strong><small>Manually enter one repository tag or digest for the destination.</small><code>example/app:stable</code></span>
+                  <span><strong>Advanced: custom registry image</strong><small>Manually enter one repository tag or digest for the destination.</small><code>example/app:stable</code></span>
                 </label>
                 <label class="image-mode-option">
                   <input type="radio" name="imageMode" value="existing">
@@ -175,6 +175,8 @@
                 <datalist id="destinationImageChoices"></datalist>
                 <small id="destinationImagesHint">Loading destination images…</small>
               </label>
+              <button type="button" id="checkRegistryImages" class="secondary">Check registry images</button>
+              <small id="registryImageStatus" class="muted"></small>
               <small id="imageModeHint" class="muted image-mode-hint"></small>
             </div>
             <label>Destination network<input id="networkMode" list="networkChoices" placeholder="bridge"><datalist id="networkChoices"><option value="bridge"><option value="host"><option value="none"></datalist></label>

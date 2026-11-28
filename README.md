@@ -48,3 +48,7 @@ Release status: the 0.0.2 branch must pass CI and two-server integration tests b
 ## Beta testing (0.0.2-beta.1)
 
 The development branch CI publishes the beta tag only after syntax checks, tests and security scans pass. Download [the beta XML](templates/my-vfe-docker-unraid-migrator-beta.xml), upload it to the Unraid user templates directory, and select the beta container in Add Container. Set a unique password and Apply. Web UI port 8220, transfer port 8221, and separate beta appdata are preconfigured. Stop the production migrator on both hosts before using the beta; locks are not shared across versions. Test disposable workloads only. The beta does not change the stable tag or main branch. If GHCR is private, the owner must make the package public before anonymous Unraid pulls work.
+
+### Revised beta.1
+
+Update both agents together (protocol 8). The beta tag is intentionally reused for testing; force-update both hosts after CI succeeds. Image checks are advisory for authentication/network failures; identical local images are recommended. Duplicate identical storage mappings share a transfer. Docker sockets are optional and require explicit approval. Storage conflicts are reported before transfer and checked again before backup.

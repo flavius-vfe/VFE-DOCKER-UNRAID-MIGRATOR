@@ -26,6 +26,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -43,7 +44,7 @@ APP_NAME = "VFE Docker Unraid Migrator"
 APP_VERSION = "0.0.2"
 # The CI-built beta image sets this environment variable; stable defaults are unchanged.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
-MIGRATION_PROTOCOL_VERSION = 7
+MIGRATION_PROTOCOL_VERSION = 8
 HEALTH_TIMEOUT = max(10, int(os.getenv("HEALTH_TIMEOUT", "120")))
 HEALTH_STABLE_SECONDS = max(3, int(os.getenv("HEALTH_STABLE_SECONDS", "15")))
 BIND_ADDRESS = os.getenv("BIND_ADDRESS", "0.0.0.0")
@@ -1083,7 +1084,9 @@ def analyze_container(container_id: str, include_sizes: bool = True) -> dict[str
             item["destination_path"] = source
         else:
             item["destination_path"] = source
-        if item["supported"] and host_path_allowed(source):
+        if mount_type == "bind" and source == "/var/run/docker.sock":
+            item.update(runtime_dependency=True, selected=False, supported=True, exists=True, size_bytes=0)
+        elif item["supported"] and host_path_allowed(source):
             local = host_to_local(source)
             item["exists"] = local.exists()
             item["is_file"] = local.is_file()
@@ -1231,6 +1234,74 @@ def clear_destination_path(destination: str, *, is_file: bool = False) -> None:
         local.mkdir(parents=True, exist_ok=True)
 
 
+def runtime_socket(mapping):
+    return mapping.get("type") == "bind" and mapping.get("source") == "/var/run/docker.sock"
+
+
+def check_runtime_socket(mapping):
+    if not runtime_socket(mapping) or mapping.get("destination_path") != "/var/run/docker.sock" or not mapping.get("runtime_confirmed"):
+        raise AppError("Docker socket requires explicit approval and the original socket path", 409)
+    if not stat.S_ISSOCK(Path("/var/run/docker.sock").stat().st_mode):
+        raise AppError("Destination Docker socket is unavailable", 409)
+
+
+def storage_groups(plan):
+    groups = {}
+    for mapping in plan.get("mounts") or []:
+        if not mapping.get("selected", True) or runtime_socket(mapping):
+            continue
+        key = (mapping.get("type"), mapping.get("destination_volume") if mapping.get("type") == "volume" else mapping.get("destination_path"))
+        group = groups.setdefault(key, [])
+        if group:
+            first = group[0]
+            for field in ("source", "is_file", "existing_policy", "destructive_confirmed"):
+                default = "error" if field == "existing_policy" else False if field in {"is_file", "destructive_confirmed"} else None
+                if field in {"existing_policy", "destructive_confirmed"} and mapping.get("existing_policy", "error") == "error" and not mapping.get("destructive_confirmed"):
+                    continue
+                if first.get(field, default) != mapping.get(field, default):
+                    raise AppError(f"Conflicting mappings for {key[1]}: source and storage policy must match", 409)
+        group.append(mapping)
+    return list(groups.values())
+
+
+def agent_inspect(inspect):
+    image = str((inspect.get("Config") or {}).get("Image") or "")
+    repository = image.split("@")[0].rsplit(":", 1)[0]
+    return repository.lower() == "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator" and any(m.get("Destination") == "/data" for m in inspect.get("Mounts") or [])
+
+
+def registry_image_status(reference):
+    reference = validate_explicit_image_reference(reference)
+    if reference.startswith("-"):
+        raise AppError("Invalid image reference", 400)
+    try:
+        result = subprocess.run(["docker", "manifest", "inspect", reference], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "unreachable", "reference": reference}
+    if result.returncode == 0:
+        return {"status": "available", "reference": reference}
+    error = result.stderr.lower()
+    status = "authentication" if any(x in error for x in ("unauthorized", "denied", "authentication", "forbidden")) else "missing" if any(x in error for x in ("manifest unknown", "no such manifest", "not found")) else "unreachable"
+    return {"status": status, "reference": reference}
+
+
+def image_availability(payload):
+    client = DockerClient()
+    source = str(payload.get("source_image") or "")
+    modes = payload.get("modes") or ["pull_configured", "pull_latest", "pull_stable", "pull_source"]
+    result = {}
+    for mode in modes:
+        if mode not in {"pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom"}:
+            continue
+        try:
+            reference = destination_image_reference({**payload, "image_mode": mode})
+            present = client.inspect_image(reference)
+            result[mode] = {"status": "local", "reference": reference} if present else registry_image_status(reference)
+        except AppError:
+            result[mode] = {"status": "invalid", "reference": source}
+    return result
+
+
 def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -1259,7 +1330,19 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     total_size = 0
     destination_paths: list[str] = []
     seen_destinations: set[str] = set()
-    for mapping_index, mapping in enumerate(plan.get("mounts") or []):
+    try:
+        groups = storage_groups(plan)
+    except AppError as exc:
+        issues.append(conflict("shared_mapping", str(exc)))
+        groups = []
+    for mapping in plan.get("mounts") or []:
+        if mapping.get("selected", True) and runtime_socket(mapping):
+            try:
+                check_runtime_socket(mapping)
+                warnings.append(conflict("runtime_socket", "Docker socket will be reconnected, not transferred; grants host Docker control."))
+            except (AppError, OSError) as exc:
+                issues.append(conflict("runtime_socket", str(exc)))
+    for mapping_index, mapping in enumerate([group[0] for group in groups]):
         if not mapping.get("selected", True):
             continue
         mount_id = str(mapping.get("id") or f"mount-{mapping_index}")
@@ -1373,6 +1456,11 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
         if isinstance(size, int) and size > 0 and not (mount_type == "volume" and policy == "skip"):
             total_size += size
 
+    if not issues:
+        try:
+            inspect_destination_storage(plan, client, existing_container)
+        except (AppError, OSError) as exc:
+            issues.append(conflict("storage_safety", str(exc)))
     replace_container_id = str((existing_container or {}).get("Id") or "") if name_policy == "replace" and plan.get("destination_name_replace_confirmed") else ""
     used = published_ports_in_use(replace_container_id or None)
     requested_ports: set[tuple[str, str, str]] = set()
@@ -1467,6 +1555,12 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     try:
         image_reference = destination_image_reference(plan)
         plan["destination_image"] = image_reference
+        if image_mode.startswith("pull_") and not client.inspect_image(image_reference):
+            checked = registry_image_status(image_reference)
+            if checked["status"] == "missing":
+                issues.append(conflict("registry_missing", f"Registry image not found: {image_reference}", actions=[{"id": "image_transfer", "label": "Transfer exact source image"}, {"id": "image_custom", "label": "Choose another tag"}]))
+            elif checked["status"] != "available":
+                warnings.append(conflict("registry_unverified", f"Registry check for {image_reference}: {checked['status']}. Pull may fail; exact transfer is safer."))
         if image_mode == "existing" and not client.inspect_image(image_reference):
             issues.append(conflict("image_missing", f"Image {image_reference} is not present on the destination.", context={"image": image_reference}, actions=[{"id": "image_existing_change", "label": "Choose destination image"}, {"id": "image_custom", "label": "Pull custom tag"}, {"id": "image_transfer", "label": "Transfer exact source image"}]))
     except AppError as exc:
@@ -1496,9 +1590,8 @@ def prepare_destination_storage(plan: dict[str, Any], *, transactional: bool = F
         apply_destination_container_policy(plan)
     client = DockerClient()
     prepared = []
-    for mapping in plan.get("mounts") or []:
-        if not mapping.get("selected", True):
-            continue
+    for group in storage_groups(plan):
+        mapping = group[0]
         policy = str(mapping.get("existing_policy") or "error")
         if mapping.get("type") == "bind":
             destination = validate_host_path(str(mapping["destination_path"]))
@@ -1531,7 +1624,16 @@ def prepare_destination_storage(plan: dict[str, Any], *, transactional: bool = F
             local = host_to_local(mountpoint)
             local.mkdir(parents=True, exist_ok=True)
             prepared.append({**mapping, "destination_path": mountpoint, "destination_volume": volume_name, "transfer_data": policy != "skip"})
-    return prepared
+    expanded = []
+    for group, primary in zip(storage_groups(plan), prepared):
+        expanded.append(primary)
+        for alias in group[1:]:
+            expanded.append({**primary, **alias, "destination_path": primary["destination_path"], "transfer_data": False})
+    for mapping in plan.get("mounts") or []:
+        if mapping.get("selected", True) and runtime_socket(mapping):
+            check_runtime_socket(mapping)
+            expanded.append({**mapping, "transfer_data": False})
+    return expanded
 
 def ensure_destination_network(plan: dict[str, Any]) -> None:
     network = plan.get("network") or {}
@@ -1805,7 +1907,9 @@ def rewrite_unraid_template(xml_text: str | None, plan: dict[str, Any], prepared
     for node in root.findall("Config"):
         config_type = node.attrib.get("Type")
         target = node.attrib.get("Target", "")
-        if config_type == "Path" and target in mount_by_target:
+        if config_type == "Path" and target not in mount_by_target:
+            root.remove(node)
+        elif config_type == "Path" and target in mount_by_target:
             mapping = mount_by_target[target]
             value = mapping.get("destination_volume") if mapping.get("type") == "volume" else mapping.get("destination_path")
             node.text = str(value or "")
@@ -2614,8 +2718,11 @@ def migration_worker(job_id: str) -> None:
             original = source_mounts.get(str(mapping.get("target")))
             if not original or original.get("Source") != mapping.get("source") or original.get("Type") != mapping.get("type"):
                 raise AppError("Source mounts changed; re-analyze the container before migrating", 409)
-            local = host_to_local(str(mapping["source"]))
-            assert_no_nested_mounts(local)
+            if runtime_socket(mapping):
+                check_runtime_socket(mapping)
+            else:
+                local = host_to_local(str(mapping["source"]))
+                assert_no_nested_mounts(local)
         if plan.get("image_mode") == "transfer":
             plan["source_image_id"] = str(source_inspect.get("Image") or "")
         source_was_running = bool((source_inspect.get("State") or {}).get("Running"))
@@ -2649,6 +2756,7 @@ def migration_worker(job_id: str) -> None:
         update_job(job_id, plan=plan)
 
         transfer_mounts = [mapping for mapping in prepared_mounts if mapping.get("transfer_data", True)]
+        job_log(job_id, f"Prepared {len(prepared_mounts)} container mappings; {len(transfer_mounts)} unique storage transfers")
         if plan.get("initial_sync", True) and transfer_mounts:
             update_job(job_id, phase="initial_sync", progress_percent=20)
             for index, mapping in enumerate(transfer_mounts):
@@ -2834,7 +2942,7 @@ def start_local_migration(plan: dict[str, Any]) -> dict[str, Any]:
     if int(destination_status.get("migration_protocol_version") or 0) != MIGRATION_PROTOCOL_VERSION:
         raise AppError(
             "The destination migration agent is not compatible with this release. "
-            "Install version 0.0.2 on both Unraid servers before starting another job.",
+            "Install the same updated beta on both Unraid servers before starting another job.",
             409,
         )
     if plan.get("image_mode", "pull_source") not in {
@@ -2971,20 +3079,20 @@ def paths_overlap(a: Path, b: Path) -> bool:
     return False
 
 
-def backup_destination(tx: dict[str, Any], plan: dict[str, Any]) -> None:
-    if tx["status"] != "reserved":
-        raise AppError("Destination transaction has already been prepared", 409)
-    client = DockerClient()
-    existing = find_container_by_name(str(plan.get("destination_name") or ""))
-    existing_id = str((existing or {}).get("Id") or "")
+def inspect_destination_storage(plan, client, existing):
+    existing_id = str((existing or {}).get("Id") or "") if plan.get("destination_name_policy") == "replace" and plan.get("destination_name_replace_confirmed") else ""
+    if existing_id and is_self_container(existing_id):
+        raise AppError("Cannot replace the migration agent", 409)
     paths = []
-    for mapping in plan.get("mounts") or []:
-        if not mapping.get("selected", True) or mapping.get("existing_policy") == "skip":
+    entries = []
+    for group in storage_groups(plan):
+        mapping = group[0]
+        if mapping.get("existing_policy") == "skip":
             continue
         if mapping.get("type") == "volume":
             volume = client.inspect_volume(str(mapping["destination_volume"]))
             if volume is None:
-                tx["storage"].append({"volume": str(mapping["destination_volume"]), "new_volume": True})
+                entries.append({"volume": str(mapping["destination_volume"]), "new_volume": True})
                 continue
             path = str(volume["Mountpoint"])
             if volume.get("Driver", "local") != "local" or volume.get("Options"):
@@ -3002,7 +3110,7 @@ def backup_destination(tx: dict[str, Any], plan: dict[str, Any]) -> None:
         paths.append(local)
         if local.exists() and not (local.is_dir() or local.is_file()):
             raise AppError("Destination must be a regular file or directory", 409)
-        tx["storage"].append({"path": path, "exists": local.exists(),
+        entries.append({"path": path, "exists": local.exists(),
                               "is_file": local.is_file(), "ready": False})
     for item in client.containers():
         cid = str(item.get("Id") or "")
@@ -3012,11 +3120,22 @@ def backup_destination(tx: dict[str, Any], plan: dict[str, Any]) -> None:
         for mount in inspect.get("Mounts") or []:
             source = str(mount.get("Source") or "")
             target = str(mount.get("Destination") or "")
-            if is_self_container(cid) and target in {"/host/mnt", "/host/var/lib/docker/volumes"}:
+            if (is_self_container(cid) or agent_inspect(inspect)) and (source, target) in {("/mnt", "/host/mnt"), ("/var/lib/docker/volumes", "/host/var/lib/docker/volumes")}:
                 # These are the agent's broad storage access mounts, not application data.
                 continue
             if source.startswith("/") and any(paths_overlap(HOST_PREFIX / source.lstrip("/"), p) for p in paths):
-                raise AppError("Destination storage is used by another container or the agent itself", 409)
+                raise AppError(f"Destination storage conflict: {container_summary(item)['name']} mounts {source} -> {target}; conflicts with {next(p for p in paths if paths_overlap(HOST_PREFIX / source.lstrip('/'), p))}", 409)
+    destination_template_path(str(plan.get("destination_name") or plan.get("container_name") or ""))
+    return entries
+
+
+def backup_destination(tx: dict[str, Any], plan: dict[str, Any]) -> None:
+    if tx["status"] != "reserved":
+        raise AppError("Destination transaction has already been prepared", 409)
+    client = DockerClient()
+    existing = find_container_by_name(str(plan.get("destination_name") or ""))
+    existing_id = str((existing or {}).get("Id") or "")
+    tx["storage"] = inspect_destination_storage(plan, client, existing)
     if existing_id:
         if is_self_container(existing_id):
             raise AppError("Cannot replace the migration agent", 409)
@@ -3363,6 +3482,12 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
+            elif path == "/api/image/check":
+                destination_id = str(payload.get("destination_server_id") or "")
+                if destination_id == load_state()["server_id"]:
+                    self._json(200, image_availability(payload))
+                else:
+                    self._json(200, signed_peer_json(destination_id, "/peer/image/check", "POST", payload, timeout=90))
             elif path == "/api/preflight":
                 destination_id = str(payload.get("destination_server_id") or "")
                 local_id = load_state()["server_id"]
@@ -3458,12 +3583,14 @@ class Handler(BaseHTTPRequestHandler):
             tx["status"] = "committed"
             write_transaction(tx)
             self._json(200, {"ok": True})
+        elif path == "/peer/image/check":
+            self._json(200, image_availability(payload))
         elif path == "/peer/preflight":
             self._json(200, destination_preflight(payload))
         elif path == "/peer/storage/prepare":
             preflight = destination_preflight(payload)
             if not preflight["ok"]:
-                raise AppError("Destination preflight changed; review the migration again", 409)
+                raise AppError("Destination preflight changed: " + "; ".join(i["message"] for i in preflight["issues"]), 409)
             backup_destination(tx, payload)
             ensure_destination_network(payload)
             mounts = prepare_destination_storage(payload, transactional=True)

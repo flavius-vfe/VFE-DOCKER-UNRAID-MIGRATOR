@@ -181,5 +181,29 @@ class SafetyTests(unittest.TestCase):
         self.assertLess(events.index("stop"), events.index("/peer/job/commit"))
 
 
+
+
+class SharedMappingTests(unittest.TestCase):
+    def test_identical_source_mounts_group_once(self):
+        a = {"type": "bind", "source": "/mnt/user/appdata/prunemate", "destination_path": "/mnt/user/appdata/prunemate", "target": "/config"}
+        b = {**a, "target": "/var/log"}
+        groups = m.storage_groups({"mounts": [a, b]})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]), 2)
+        with self.assertRaises(m.AppError):
+            m.storage_groups({"mounts": [a, {**b, "source": "/mnt/user/appdata/other"}]})
+
+    def test_socket_is_not_storage(self):
+        socket = {"type": "bind", "source": "/var/run/docker.sock", "destination_path": "/var/run/docker.sock", "target": "/var/run/docker.sock"}
+        self.assertEqual(m.storage_groups({"mounts": [socket]}), [])
+        with self.assertRaises(m.AppError):
+            m.check_runtime_socket(socket)
+
+    def test_registry_reports_missing(self):
+        from types import SimpleNamespace
+        with patch.object(m.subprocess, "run", return_value=SimpleNamespace(returncode=1, stderr="manifest unknown")):
+            self.assertEqual(m.registry_image_status("example/app:stable")["status"], "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

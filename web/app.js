@@ -92,7 +92,7 @@ function updateImageModeUI() {
   $("imageModeHint").textContent = hints[mode] || "";
 }
 
-async function loadDestinationImages() {
+async function loadDestinationImages(recommend = false) {
   const destinationId = $("destinationServer").value;
   if (!destinationId) return;
   $("destinationImagesHint").textContent = "Loading destination images…";
@@ -103,6 +103,13 @@ async function loadDestinationImages() {
       `<option value="${escapeHtml(item.reference)}">${escapeHtml(item.short_id || "")}</option>`
     ).join("");
     $("destinationImagesHint").textContent = `${state.destinationImages.length} destination image reference(s) available.`;
+    const match = state.destinationImages.find(item => item.image_id === state.analysis?.container?.image_id);
+    if (match && recommend && selectedImageMode() === "transfer") {
+      $("existingImageReference").value = match.image_id;
+      setImageMode("existing");
+      $("destinationImagesHint").textContent = "Identical image found on destination; no transfer required.";
+    }
+    if (recommend) checkRegistryImages();
   } catch (error) {
     state.destinationImages = [];
     $("destinationImageChoices").innerHTML = "";
@@ -110,6 +117,18 @@ async function loadDestinationImages() {
   }
 }
 
+async function checkRegistryImages() {
+  const source = state.analysis?.container?.image;
+  const destination = $("destinationServer").value;
+  if (!source || !destination) return;
+  const status = $("registryImageStatus");
+  status.textContent = "Checking registry references from destination…";
+  try {
+    const result = await api("/api/image/check", {method:"POST",body:JSON.stringify({destination_server_id:destination, source_image:source, custom_image:$("customImageReference").value, modes:["pull_configured","pull_latest","pull_stable","pull_source",...($("customImageReference").value.trim()?["pull_custom"]:[])]})});
+    if (source !== state.analysis?.container?.image || destination !== $("destinationServer").value) return;
+    status.textContent = Object.entries(result).map(([mode, item]) => `${item.reference}: ${item.status}`).filter((v,i,a)=>a.indexOf(v)===i).join(" · ");
+  } catch(error) { status.textContent = "Registry check unavailable: " + error.message; }
+}
 function formatBytes(value) {
   if (value === null || value === undefined) return "Unknown";
   let number = Number(value);
@@ -398,10 +417,10 @@ function populateMapping() {
   $("selectedContainerTitle").textContent = `${analysis.container.name} · ${analysis.container.image}`;
   updateSourceImageExamples();
   const explicitImageVersion = imageHasExplicitVersion(analysis.container.image);
-  setImageMode(explicitImageVersion ? "pull_source" : "transfer");
+  setImageMode("transfer");
   $("customImageReference").value = explicitImageVersion ? analysis.container.image : "";
   $("existingImageReference").value = "";
-  loadDestinationImages();
+  loadDestinationImages(true);
   $("destinationName").value = analysis.container.name;
   const mode = analysis.network.mode || "bridge";
   $("networkMode").value = mode;
@@ -416,8 +435,8 @@ function populateMapping() {
       <input class="mount-selected" type="checkbox" ${mount.selected && mount.supported ? "checked" : ""} ${mount.supported ? "" : "disabled"}>
       <div class="source"><strong>${escapeHtml(mount.target)}</strong><small>${escapeHtml(mount.type)} · ${escapeHtml(mount.source)} · ${formatBytes(mount.size_bytes)}</small></div>
       <span class="arrow">→</span>
-      <input class="mount-destination" value="${escapeHtml(destination)}" ${mount.supported ? "" : "disabled"}>
-      <span class="mapping-policy">Conflicts are resolved during preflight</span>
+      <input class="mount-destination" value="${escapeHtml(destination)}" ${mount.supported && !mount.runtime_dependency ? "" : "disabled"}>
+      <span class="mapping-policy">${mount.runtime_dependency ? "Optional runtime dependency — no data copy; requires approval" : "Conflicts are resolved during preflight"}</span>
     </div>`;
   }).join("");
 
@@ -460,6 +479,7 @@ function collectPlan() {
     return {
       ...source,
       selected: row.querySelector(".mount-selected").checked,
+      runtime_confirmed: !!source.runtime_dependency && row.querySelector(".mount-selected").checked && confirm("Reconnect the destination Docker socket? This grants powerful access to Docker on the destination host."),
       destination_path: source.type === "bind" ? destination : source.destination_path,
       destination_volume: source.type === "volume" ? destination : source.destination_volume,
       existing_policy: sameDestination ? (previous?.existing_policy || "error") : "error",
@@ -873,3 +893,5 @@ $("rollbackButton").onclick = async () => {
 };
 
 initialize();
+
+$("checkRegistryImages").onclick = checkRegistryImages;
