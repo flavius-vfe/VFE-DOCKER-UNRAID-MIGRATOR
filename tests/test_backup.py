@@ -267,3 +267,18 @@ class BackupTests(unittest.TestCase):
                 m.alternate_restore_config(info,manifest,"demo")
             with self.assertRaises(m.AppError):
                 m.alternate_restore_config({"HostConfig":{"NetworkMode":"host"}},manifest,"demo-copy")
+
+    def test_custom_alternate_storage_rejects_original(self):
+        info={"HostConfig":{"NetworkMode":"bridge"}}
+        manifest={"container_name":"demo","mounts":[{"source":"/mnt/user/appdata/demo","type":"bind"}]}
+        with patch.object(m,"host_to_local",side_effect=lambda x:Path(x)):
+            self.assertEqual(m.alternate_restore_config(info,manifest,"copy",{"/mnt/user/appdata/demo":"/mnt/user/appdata/custom"})["/mnt/user/appdata/demo"],"/mnt/user/appdata/custom")
+            with self.assertRaises(m.AppError):
+                m.alternate_restore_config(info,manifest,"copy",{"/mnt/user/appdata/demo":"/mnt/user/appdata/demo"})
+    def test_alternate_ports_reject_reserved_and_unknown(self):
+        info={"HostConfig":{"PortBindings":{"8080/tcp":[{"HostPort":"8080"}]}}}
+        inventory=[{"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":"8080"}]}}}]
+        self.assertEqual(m.alternate_port_bindings(info,{"8080/tcp":8180},inventory)["8080/tcp"][0]["HostPort"],"8180")
+        for request in ({"8080/tcp":8080},{"999/tcp":8180},{"8080/tcp":0},{"8080/tcp":True}):
+            with self.assertRaises(m.AppError):
+                m.alternate_port_bindings(info,request,inventory)

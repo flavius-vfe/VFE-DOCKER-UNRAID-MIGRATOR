@@ -136,3 +136,7 @@ A same-name existing standalone destination container can now receive backup dat
 ### Alternate-name recovery preview
 
 Restore as new creates a stopped standalone bridge-network container with a user-selected unused name and separate unused bind directories suffixed with -restore-<name>. Published ports are deliberately removed, not automatically reassigned; configure unique ports before startup. Original container and data are untouched. No XML template is generated for the alternate name. Named volumes, host/custom networking, Compose and group recovery are excluded. Live testing required.
+
+### Alternate restore configuration
+
+Restore as new now opens a configuration dialog for editable bind destinations and optional host port mappings. Only unused nonoverlapping storage and archived container ports are allowed. Port reservations of existing Docker containers are checked, including stopped containers; non-Docker services are not checked. Bindings use all IPv4 interfaces and default to no published ports. Preflight repeats before mutation. The recovered container remains stopped. Custom networks, XML generation and destructive container replacement remain unsupported.

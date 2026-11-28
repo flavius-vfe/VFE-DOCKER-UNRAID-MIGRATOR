@@ -1090,8 +1090,14 @@ async function restoreBackupVersion(id,alternate=false){
   const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
   if(alternate){const name=prompt("New container name",v.container_name+"-recovered");if(!name)return;payload.alternate_name=name.trim();}
   try{
-    const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
-    if(plan.alternate&&!confirm("Create isolated stopped container "+plan.container+" with NO published host ports and these NEW directories? "+plan.paths.join(", ")+" . Existing containers and appdata are unchanged. Configure unique ports before startup."))return;
+    let plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
+    if(plan.alternate){
+      const options=await configureAlternateRestore(plan);
+      if(!options)return;
+      Object.assign(payload,options);
+      plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
+      if(!confirm("Create stopped container "+plan.container+"? New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
+    }
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
     if(plan.existing_container_id&&!confirm("A destination container named "+plan.container+" already exists. Restore data into this existing container? Its current Docker configuration and image will be retained, its current appdata preserved, and it will remain stopped with restart disabled after recovery. Cancel to leave it untouched."))return;
     let storagePolicy="preserve",deleteConfirmation="";
@@ -1186,5 +1192,32 @@ function chooseRestoreStorage(paths){
     dialog.addEventListener("cancel",()=>{resolve("");dialog.remove();});
     document.body.append(dialog);
     dialog.showModal();
+  });
+}
+
+function configureAlternateRestore(plan){
+  return new Promise(resolve=>{
+    const d=document.createElement("dialog");d.className="restore-storage-dialog";
+    const heading=document.createElement("h3");heading.textContent="Configure new container: "+plan.container;d.append(heading);
+    const form=document.createElement("form");d.append(form);
+    const storage=[],ports=[];
+    const add=(label,value,type)=>{
+      const row=document.createElement("label");row.textContent=label;
+      const input=document.createElement("input");input.type=type;input.value=value;row.append(input);form.append(row);return input;
+    };
+    for(const [source,target] of Object.entries(plan.storage_map||{})){
+      const input=add("Destination for "+source,target,"text");input.required=true;storage.push([source,input]);
+    }
+    const note=document.createElement("p");note.textContent="Optional host ports (all IPv4 interfaces). Leave blank to disable publication. Docker reservations are checked; other host services may still occupy a port.";form.append(note);
+    for(const key of plan.port_options||[]){
+      const input=add("Host port for "+key,"","number");input.min="1";input.max="65535";input.step="1";ports.push([key,input]);
+    }
+    const submit=document.createElement("button");submit.type="submit";submit.className="primary";submit.textContent="Validate configuration";form.append(submit);
+    const cancel=document.createElement("button");cancel.type="button";cancel.className="secondary";cancel.textContent="Cancel";form.append(cancel);
+    const finish=value=>{d.close();d.remove();resolve(value);};
+    cancel.onclick=()=>finish(null);
+    d.addEventListener("cancel",e=>{e.preventDefault();finish(null);});
+    form.onsubmit=e=>{e.preventDefault();finish({alternate_storage:Object.fromEntries(storage.map(([k,v])=>[k,v.value.trim()])),alternate_ports:Object.fromEntries(ports.filter(([,v])=>v.value!=="").map(([k,v])=>[k,Number(v.value)]))});};
+    document.body.append(d);d.showModal();
   });
 }

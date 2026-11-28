@@ -4346,7 +4346,7 @@ def require_restore_storage_approval(payload,info,items):
         raise AppError("Destination storage changed or existing directories were not explicitly approved: "+", ".join(required),409)
 
 
-def alternate_restore_config(info,manifest,name):
+def alternate_restore_config(info,manifest,name,overrides=None):
     if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",name) or name==manifest["container_name"]:
         raise AppError("Choose a different valid container name",400)
     host=info.get("HostConfig") or {}
@@ -4363,7 +4363,48 @@ def alternate_restore_config(info,manifest,name):
         target=str(Path(source).parent/(local.name+"-restore-"+name))
         host_to_local(target)
         mapping[source]=target
+    if overrides is not None:
+        if not isinstance(overrides,dict) or set(overrides)!=set(mapping):
+            raise AppError("Provide exactly one destination for each archived bind directory",400)
+        for source,target in overrides.items():
+            if not isinstance(target,str) or not target.startswith("/mnt/") or target!=os.path.normpath(target):
+                raise AppError("Invalid destination storage path",400)
+            local=host_to_local(target)
+            if any(paths_overlap(local,host_to_local(original)) for original in mapping):
+                raise AppError("Alternate destination overlaps original storage",409)
+            mapping[source]=target
+    for i,target in enumerate(mapping.values()):
+        if any(paths_overlap(host_to_local(target),host_to_local(other)) for other in list(mapping.values())[:i]):
+            raise AppError("Alternate storage destinations overlap",409)
     return mapping
+
+
+def alternate_port_bindings(info,requested,inventory):
+    original=(info.get("HostConfig") or {}).get("PortBindings") or {}
+    if requested is None:
+        return {}
+    if not isinstance(requested,dict) or not set(requested)<=set(original):
+        raise AppError("Only archived container ports may be published",400)
+    occupied=set()
+    for item in inventory:
+        for key,bindings in ((item.get("HostConfig") or {}).get("PortBindings") or {}).items():
+            protocol=key.rsplit("/",1)[-1]
+            for binding in bindings or []:
+                port=str(binding.get("HostPort") or "")
+                if port.isdigit():
+                    occupied.add((int(port),protocol))
+    result={}
+    for key,value in requested.items():
+        if not re.fullmatch(r"[0-9]+/(tcp|udp|sctp)",key):
+            raise AppError("Invalid archived container port",400)
+        if not isinstance(value,int) or isinstance(value,bool) or not 1<=value<=65535:
+            raise AppError("Host port must be between 1 and 65535",400)
+        pair=(value,key.rsplit("/",1)[-1])
+        if pair in occupied:
+            raise AppError("Destination Docker port is already reserved: "+str(value)+"/"+pair[1],409)
+        occupied.add(pair)
+        result[key]=[{"HostIp":"0.0.0.0","HostPort":str(value)}]
+    return result
 
 
 def restore_plan(payload, group_provider=False):
@@ -4400,7 +4441,11 @@ def restore_plan(payload, group_provider=False):
             raise AppError("Cannot restore into an automatically removed container",409)
     if recreate:
         validate_recreate_config(info, manifest, folder, client, group_provider)
-    remap=alternate_restore_config(info,manifest,alternate) if alternate else {}
+    remap=alternate_restore_config(info,manifest,alternate,payload.get("alternate_storage")) if alternate else {}
+    if not alternate and ("alternate_storage" in payload or "alternate_ports" in payload):
+        raise AppError("Custom storage and ports require alternate recovery",400)
+    info["_restore_storage_map"]=remap
+    info["_restore_port_options"]=sorted(((info.get("HostConfig") or {}).get("PortBindings") or {}).keys()) if alternate else []
     info["_restore_target_name"]=target_name
     info["_restore_alternate"]=bool(alternate)
     if is_self_container(cid) or agent_inspect(info):
@@ -4438,10 +4483,12 @@ def restore_plan(payload, group_provider=False):
         items.append({"source":source,"archive":m["archive"],"archive_root":archive_root,"existed":local.exists(),"volume":volume})
     if not items and not group_provider:
         raise AppError("No restorable storage mounts",409)
+    restore_inventory=[]
     for other in client.containers():
         if other["Id"]==cid:
             continue
         oi=client.inspect_container(other["Id"])
+        restore_inventory.append(oi)
         mode=str((oi.get("HostConfig") or {}).get("NetworkMode") or "")
         if mode.startswith("container:") and mode.split(":",1)[1] in {cid,cid[:12],manifest["container_name"]}:
             raise AppError("Another container depends on the restore target",409)
@@ -4455,7 +4502,7 @@ def restore_plan(payload, group_provider=False):
         for mount in info.get("Mounts",[]):
             if mount.get("Source") in remap:
                 mount["Source"]=remap[mount["Source"]]
-        info["HostConfig"]["PortBindings"]={}
+        info["HostConfig"]["PortBindings"]=alternate_port_bindings(info,payload.get("alternate_ports"),restore_inventory)
         info["HostConfig"]["PublishAllPorts"]=False
     return version,folder,info,items
 
@@ -4650,7 +4697,7 @@ def restore_worker(job,payload):
         # Re-run preflight after extraction, before any live storage mutation.
         _,_,fresh_info,fresh_items=restore_plan(payload)
         require_restore_storage_approval(payload,fresh_info,fresh_items)
-        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_items!=items:
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_items!=items or (alternate and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
         backup_progress(job,"stopping","Preparing target container")
         if not recreate:
@@ -4719,7 +4766,7 @@ def restore_worker(job,payload):
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
         if alternate:
-            job["recovery_note"]="Alternate container created stopped with no published ports. Original container and data unchanged. Configure unique ports and verify dependencies before startup. No Unraid XML generated."
+            job["recovery_note"]="Alternate container created stopped with selected port mappings (if any). Original container and data unchanged. Verify host port availability and dependencies before startup. No Unraid XML generated."
         job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
         job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
         if cross_server and payload.get("existing_storage_policy")=="delete":
@@ -5271,7 +5318,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":
