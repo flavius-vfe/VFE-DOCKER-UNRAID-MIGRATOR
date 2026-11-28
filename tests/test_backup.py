@@ -455,3 +455,11 @@ class BackupTests(unittest.TestCase):
         report=m.restored_configuration_report(info,observed,{"image_id":"exact"},"demo","container:new")
         self.assertEqual(report["checks"]["Network mode"],"matched")
         self.assertEqual(report["checks"]["Mount mappings and access"],"mismatch")
+
+    def test_restore_manager_adapts_only_existing_host_metadata(self):
+        info={"Config":{"Env":["HOST_HOSTNAME=Tower3","HOST_CONTAINERNAME=original","TZ=Europe/Bucharest","TOKEN=a=b"]}}
+        m.adapt_restored_host_metadata(info,"Tower4","recovered")
+        self.assertEqual(info["Config"]["Env"],["HOST_HOSTNAME=Tower4","HOST_CONTAINERNAME=recovered","TZ=Europe/Bucharest","TOKEN=a=b"])
+        info={"Config":{"Env":["TZ=UTC"]}}
+        m.adapt_restored_host_metadata(info,"Tower4","recovered")
+        self.assertEqual(info["Config"]["Env"],["TZ=UTC"])

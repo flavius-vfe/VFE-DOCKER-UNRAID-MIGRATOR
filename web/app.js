@@ -1409,8 +1409,8 @@ async function openRestoreOptions(id){
     const progress=section("4. Live restoration progress");progress.hidden=true;
     const validate=el("button","Validate configuration",controls);validate.className="primary";
     const start=el("button","Start restoration",controls);start.className="primary";start.disabled=true;
-    let draft=null,plan=null,readSettings=null,readApprovals=null,busy=false,jobId=null;
-    const invalidate=()=>{start.disabled=true;plan=null;review.replaceChildren();el("summary","3. Review and safety approvals",review);};
+    let draft=null,plan=null,readSettings=null,readApprovals=null,busy=false,jobId=null,revision=0;
+    const invalidate=()=>{revision++;start.disabled=true;plan=null;review.replaceChildren();el("summary","3. Review and safety approvals",review);};
     const visible=(i,on)=>{i.parentElement.hidden=!on;};
     const refreshBasic=()=>{
       const fresh=method.value==="new"||method.value==="normal"&&!o.existing;
@@ -1485,7 +1485,7 @@ async function openRestoreOptions(id){
       readSettings=p0=>{
         const p={...p0};
         if(storage.length)p.alternate_storage=Object.fromEntries(storage.map(([k,i])=>[k,i.value.trim()]));
-        if(p.alternate||plan?.network_selected||draft?.restore_network||draft?.restore_networks||draft?.restore_create_network)p.alternate_ports=Object.fromEntries(ports.filter(([,i])=>i.value!=="").map(([k,i])=>[k,Number(i.value)]));
+        if(storage.length||draft?.alternate_name||draft?.restore_network||draft?.restore_networks||draft?.restore_create_network)p.alternate_ports=Object.fromEntries(ports.filter(([,i])=>i.value!=="").map(([k,i])=>[k,Number(i.value)]));
         const edits={...(p.configuration_edits||{})};editReaders.forEach(fn=>fn(edits));if(Object.keys(edits).length)p.configuration_edits=edits;
         return p;
       };
@@ -1517,9 +1517,10 @@ async function openRestoreOptions(id){
     validate.onclick=async()=>{
       if(busy)return;busy=true;validate.disabled=true;start.disabled=true;error.textContent="Validating…";
       try{
+        const rev=revision;
         const p=draft&&readSettings?readSettings(draft):basicPayload();
         const result=await request(method.value==="group"?"group-plan":"plan",p);
-        if(session!==restoreManagerSession)return;
+        if(session!==restoreManagerSession||rev!==revision)return;
         if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
         const first=!draft;draft=p;plan=result;renderSettings(result);
         if(first&&(result.alternate||result.network_selected)){error.textContent="Review storage and ports, then validate again.";return;}
@@ -1530,12 +1531,13 @@ async function openRestoreOptions(id){
       if(busy||!plan||!draft)return;busy=true;start.disabled=true;validate.disabled=true;
       try{
         const approvals=readApprovals();const p={...draft,...approvals};
+        body.inert=true;close.disabled=true;
         const job=await request(method.value==="group"?"group-start":"start",p);
         jobId=job.id;trackedBackupId=jobId;backupSeenActive.add(jobId);error.textContent="Restore started.";
         basic.hidden=settings.hidden=review.hidden=true;progress.hidden=false;progress.open=true;validate.hidden=start.hidden=true;
         const status=el("p","Queued",progress);const bar=el("progress",null,progress);const log=el("pre","",progress);
         const poll=async()=>{if(session!==restoreManagerSession)return;try{const result=await api("/api/backups");const j=(result.jobs||[]).find(x=>x.id===jobId);if(j){status.textContent=j.status+" · "+j.phase+" · "+(j.detail||j.error||"");if(Number.isFinite(j.units_done)&&j.units_total>0){bar.max=j.units_total;bar.value=j.units_done;}else bar.removeAttribute("value");log.textContent=(j.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");if(backupTerminal(j)){bar.hidden=true;await loadBackupHistory();return;}}}catch(e){status.textContent="Status unavailable: "+e.message;}setTimeout(poll,2000);};poll();
-      }catch(e){error.textContent=e.message;validate.disabled=false;start.disabled=false;}finally{busy=false;}
+      }catch(e){error.textContent=e.message;validate.disabled=false;start.disabled=true;plan=null;}finally{busy=false;body.inert=false;close.disabled=false;}
     };
   }catch(e){error.textContent=e.message;}
 }

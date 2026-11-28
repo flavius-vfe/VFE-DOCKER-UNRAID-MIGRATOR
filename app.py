@@ -4626,6 +4626,12 @@ def alternate_port_bindings(info,requested,inventory):
     return result
 
 
+def adapt_restored_host_metadata(info,server_name,target_name):
+    config=info.setdefault("Config",{})
+    metadata={"HOST_HOSTNAME":server_name,"HOST_CONTAINERNAME":target_name}
+    config["Env"]=[v.partition("=")[0]+"="+metadata[v.partition("=")[0]] if v.partition("=")[0] in metadata else v for v in config.get("Env") or []]
+
+
 def apply_restore_config_edits(info,payload,client,manifest):
     edits=payload.get("configuration_edits")
     if edits is None:
@@ -4810,13 +4816,13 @@ def restore_plan(payload, group_provider=False):
             raise AppError("Published ports require bridge networking",409)
         port_info={"HostConfig":{"PortBindings":{key:[] for key in info["_restore_port_options"]}}}
         info["HostConfig"]["PortBindings"]=alternate_port_bindings(port_info,requested,restore_inventory)
+    if payload.get("adapt_host_metadata") is True:
+        if not recreate or group_provider:
+            raise AppError("Host metadata adaptation requires standalone recreation",409)
+        adapt_restored_host_metadata(info,public_server_info()["server_name"],target_name)
     if payload.get("configuration_edits") is not None:
         if group_provider:
             raise AppError("Group configuration editing is not supported",409)
-        if payload.get("adapt_host_metadata") is True:
-            config=info.setdefault("Config",{})
-            metadata={"HOST_HOSTNAME":public_server_info()["server_name"],"HOST_CONTAINERNAME":target_name}
-            config["Env"]=[v.partition("=")[0]+"="+metadata[v.partition("=")[0]] if v.partition("=")[0] in metadata else v for v in config.get("Env") or []]
         apply_restore_config_edits(info,payload,client,manifest)
     return version,folder,info,items
 
@@ -5256,7 +5262,7 @@ def restore_worker(job,payload):
             job["recovery_note"]="Existing destination container configuration retained; restored data installed. Container remains stopped with restart disabled. Fence original source and disable Unraid autostart before startup."
         else:
             restore_runtime(job)
-        if recreate and not alternate and not replace_id and not info.get("_restore_network_id") and not payload.get("configuration_edits") and not payload.get("restore_template_socket"):
+        if recreate and not alternate and not replace_id and not info.get("_restore_network_id") and not payload.get("configuration_edits") and not payload.get("restore_template_socket") and not payload.get("adapt_host_metadata"):
             template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
             target=destination_template_path(manifest["container_name"])
             if template.exists() and not target.exists():
@@ -5265,7 +5271,7 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
-        if recreate and (alternate or replace_id or info.get("_restore_network_id") or payload.get("configuration_edits") or payload.get("restore_template_socket")):
+        if recreate and (alternate or replace_id or info.get("_restore_network_id") or payload.get("configuration_edits") or payload.get("restore_template_socket") or payload.get("adapt_host_metadata")):
             backup_progress(job,"template","Regenerating Unraid template")
             job["template_note"]=install_recovered_template(job,folder,info,manifest,target_name)
         if replace_id:
