@@ -555,3 +555,28 @@ class BackupTests(unittest.TestCase):
 
     def test_non_compose_identity_is_none(self):
         self.assertIsNone(m.compose_identity({"Config":{"Labels":{}}}))
+
+    def test_delete_group_member_preserves_other_versions_and_dependency(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            server=Path(tmp)/"Tower3"
+            folder=server/"provider"/"stamp"
+            sibling=server/"consumer"/"stamp"
+            folder.mkdir(parents=True)
+            sibling.mkdir(parents=True)
+            group=server/"_backup_groups"/"stamp.json"
+            group.parent.mkdir()
+            data={"format":"vfe-backup-group","group_id":"g","versions":[{"id":"a"},{"id":"b"}],"network_dependencies":[{"container_id":"consumer","provider_id":"provider"}]}
+            group.write_text(json.dumps(data))
+            manifest={"backup_id":"a","group_id":"g","container_id":"provider","files":[]}
+            for name in ("manifest.json","checksums.sha256"):
+                (folder/name).write_text("")
+            with patch.object(m,"backup_pins",return_value=set()),patch.object(m,"backup_records",return_value=[]),patch.object(m,"host_to_local",return_value=folder),patch.object(m,"verify_backup_folder",return_value=manifest),patch.object(m,"assert_no_nested_mounts"):
+                self.assertEqual(m.delete_backup_version({"id":"a","path":"unused"})["status"],"deleted")
+            self.assertFalse(folder.exists())
+            self.assertTrue(sibling.exists())
+            updated=json.loads(group.read_text())
+            self.assertEqual(updated["versions"],[{"id":"b"}])
+            self.assertEqual(updated["network_dependencies"],data["network_dependencies"])
+            with self.assertRaises(m.AppError):
+                m.group_restore_order([{"container_id":"consumer","container_name":"consumer","network_provider":"provider"}])

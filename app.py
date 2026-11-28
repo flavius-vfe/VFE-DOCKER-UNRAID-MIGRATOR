@@ -3929,6 +3929,20 @@ def backup_catalog_action(payload):
         return delete_backup_version(version)
 
 
+def group_after_backup_deletion(data,manifest):
+    if data.get("format")!="vfe-backup-group" or data.get("group_id")!=manifest["group_id"]:
+        raise AppError("Invalid backup group identity",409)
+    versions=data.get("versions")
+    if not isinstance(versions,list) or sum(v.get("id")==manifest["backup_id"] for v in versions)!=1:
+        raise AppError("Backup group member identity mismatch",409)
+    updated=copy.deepcopy(data)
+    updated["versions"]=[v for v in versions if v["id"]!=manifest["backup_id"]]
+    # Keep edges for surviving consumers even when their provider was deleted.
+    # Group recovery must still reject a missing provider, not silently detach it.
+    updated["network_dependencies"]=[e for e in data.get("network_dependencies",[]) if e.get("container_id")!=manifest["container_id"]]
+    return updated
+
+
 def delete_backup_version(version):
     if version["id"] in backup_pins():
         raise AppError("Protected backup version; unpin it first",409)
@@ -3936,15 +3950,18 @@ def delete_backup_version(version):
     if any(job.get("status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
         raise AppError("Incomplete backup group is protected",409)
     # Group references must never silently become invalid.
-    group=folder.parent.parent / "_backup_groups" / (folder.name+".json")
+    group=safe_backup_child(safe_backup_child(folder.parent.parent,"_backup_groups"),folder.name+".json")
+    data=None
     if group.is_symlink():
         raise AppError("Unsafe group manifest",409)
     if group.is_file():
         data=json.loads(group.read_text())
-        if len(data.get("versions",[]))>1:
-            raise AppError("This backup belongs to a multi-container group; individual deletion is blocked in this beta",409)
+
     # Remove only recognized backup contents; reject unexpected files or nested mounts.
     m=verify_backup_folder(folder)
+    if m.get("backup_id")!=version["id"]:
+        raise AppError("Backup identity mismatch",409)
+    updated=group_after_backup_deletion(data,m) if data is not None else None
     expected={x["name"] for x in m["files"]}|{"manifest.json","checksums.sha256"}
     actual=set()
     for file in folder.rglob("*"):
@@ -3955,9 +3972,21 @@ def delete_backup_version(version):
     if actual!=expected:
         raise AppError("Unexpected files in backup folder; refusing deletion",409)
     assert_no_nested_mounts(folder)
-    shutil.rmtree(folder)
-    if group.is_file():
-        group.unlink()
+    # Hide only the selected archive before updating group metadata. A failed
+    # metadata write restores its visible path; an interrupted cleanup leaves
+    # a private tombstone rather than exposing a partially deleted backup.
+    tombstone=safe_backup_child(folder.parent,".deleting-"+str(uuid.uuid4()))
+    folder.rename(tombstone)
+    try:
+        if updated is not None:
+            if updated["versions"]:
+                atomic_write_json(group,updated)
+            else:
+                group.unlink()
+    except Exception:
+        tombstone.rename(folder)
+        raise
+    shutil.rmtree(tombstone)
     return {"ok":True,"status":"deleted"}
 
 
