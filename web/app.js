@@ -229,6 +229,7 @@ function showView(name) {
   $("pageTitle").textContent = titles[name] || name;
   document.querySelector(".sidebar").classList.remove("open");
   if (name === "backup") loadBackupContainers();
+  if (name === "schedules") loadScheduleView();
   if (name === "backup-history") loadBackupHistory();
   if (name === "jobs") loadJobs();
   if (name === "servers") loadServers();
@@ -1011,8 +1012,9 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml(catalogVerified.get(v.id)||"Not reverified")+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
   qsa(".backup-restore").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id));
+  qsa(".backup-pin").forEach(b=>b.onclick=()=>{const v=catalogVersions.find(x=>x.id===b.dataset.id);if(v)backupCatalogAction(v.id,v.pinned?"unpin":"pin");});
   qsa(".backup-verify").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"verify"));
   qsa(".backup-delete").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"delete"));
 }
@@ -1024,7 +1026,7 @@ async function backupCatalogAction(id,action){
     const result=await api("/api/backups/catalog/action",{method:"POST",body:JSON.stringify({root:$("backupCatalogRoot").value.trim(),id,path:version.path,action,confirmed:action==="delete"})});
     if(action==="verify")catalogVerified.set(id,"Verified");
     else catalogVerified.delete(id);
-    flash(action==="verify"?"Backup checksum verification passed":"Backup version deleted");
+    flash(action==="verify"?"Backup checksum verification passed":action==="delete"?"Backup version deleted":action==="pin"?"Backup protected":"Backup unpinned");
     await loadBackupCatalog();
   }catch(e){if(action==="verify"){catalogVerified.set(id,"Verification failed");renderBackupCatalog();}flash(e.message,"bad");}
 }
@@ -1043,3 +1045,26 @@ async function restoreBackupVersion(id){
     await loadBackupHistory();
   }catch(e){flash(e.message,"bad");}
 }
+
+async function loadScheduleView(){
+  try{
+    const c=await api("/api/containers");
+    $("scheduleContainers").innerHTML=(c.containers||[]).map(x=>'<label class="check-row"><input class="schedule-select" type="checkbox" value="'+escapeHtml(x.id)+'"><span>'+escapeHtml(x.name)+'</span></label>').join("");
+    await loadSchedules();
+  }catch(e){flash(e.message,"bad");}
+}
+async function loadSchedules(){
+  const r=await api("/api/backups/schedules");
+  $("scheduleList").innerHTML=(r.schedules||[]).map(p=>'<article class="job-card"><div class="job-main"><strong>'+escapeHtml(p.name)+'</strong><small>'+escapeHtml(p.frequency+' · '+p.time+' UTC · '+(p.enabled?'Enabled':'Disabled'))+'</small><small>'+escapeHtml(p.containers.join(", ")+' · Keep '+p.keep)+'</small><small>'+escapeHtml(p.last_result||"")+'</small></div><div class="history-actions"><button class="secondary schedule-toggle" data-id="'+escapeHtml(p.id)+'">'+(p.enabled?'Disable':'Enable')+'</button><button class="danger schedule-delete" data-id="'+escapeHtml(p.id)+'">Delete</button></div></article>').join("")||'<p class="muted">No backup schedules.</p>';
+  qsa(".schedule-toggle").forEach(b=>b.onclick=()=>scheduleChange("toggle",b.dataset.id));
+  qsa(".schedule-delete").forEach(b=>b.onclick=()=>{if(confirm("Delete this schedule? Existing backups will be retained."))scheduleChange("delete",b.dataset.id);});
+}
+async function scheduleChange(action,id){
+  try{await api("/api/backups/schedules",{method:"POST",body:JSON.stringify({action,id})});await loadSchedules();}catch(e){flash(e.message,"bad");}
+}
+$("scheduleCreate").onclick=async()=>{
+  try{
+    await api("/api/backups/schedules",{method:"POST",body:JSON.stringify({action:"create",name:$("scheduleName").value,path:$("schedulePath").value,frequency:$("scheduleFrequency").value,time:$("scheduleTime").value,weekday:Number($("scheduleWeekday").value),monthday:Number($("scheduleMonthday").value),keep:Number($("scheduleKeep").value),exact_images:$("scheduleImages").checked,container_ids:qsa(".schedule-select:checked").map(x=>x.value)})});
+    flash("Schedule created disabled. Enable when ready.");await loadSchedules();
+  }catch(e){flash(e.message,"bad");}
+};

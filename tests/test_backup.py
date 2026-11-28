@@ -53,3 +53,19 @@ class BackupTests(unittest.TestCase):
                     t.addfile(info)
                 with self.assertRaises(m.AppError):
                     m.extract_restore_archive(archive,p,"app")
+
+    def test_schedule_slot_deduplication(self):
+        from datetime import datetime, timezone
+        now=datetime(2026,11,28,3,0,tzinfo=timezone.utc)
+        p={"time":"03:00","frequency":"daily","last_slot":""}
+        self.assertTrue(m.schedule_due(p,now))
+        p["last_slot"]="2026-11-28T03:00Z"
+        self.assertFalse(m.schedule_due(p,now))
+        p.update(frequency="weekly",weekday=0,last_slot="")
+        self.assertFalse(m.schedule_due(p,now))
+        p["weekday"]=5
+        self.assertTrue(m.schedule_due(p,now))
+    def test_pins_block_deletion(self):
+        with patch.object(m,"backup_pins",return_value={"protected"}):
+            with self.assertRaises(m.AppError):
+                m.delete_backup_version({"id":"protected"})

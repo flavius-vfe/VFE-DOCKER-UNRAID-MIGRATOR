@@ -3546,7 +3546,7 @@ def backup_catalog(path):
                     m=json.loads(manifest_file.read_text())
                     if m.get("format")!="vfe-docker-backup" or m.get("schema")!=2:
                         continue
-                    result.append({"id":m["backup_id"],"group_id":m["group_id"],"server_id":m["server_id"],"server_name":m["server_name"],"container_name":m["container_name"],"image":m.get("image"),"created_at":m["created_at"],"path":destination_host_path(version),"bytes":sum(int(x["bytes"]) for x in m["files"])})
+                    result.append({"id":m["backup_id"],"group_id":m["group_id"],"server_id":m["server_id"],"server_name":m["server_name"],"container_name":m["container_name"],"image":m.get("image"),"created_at":m["created_at"],"path":destination_host_path(version),"bytes":sum(int(x["bytes"]) for x in m["files"]),"pinned":m["backup_id"] in backup_pins()})
                 except (OSError,ValueError,KeyError,TypeError):
                     continue
     return sorted(result,key=lambda x:x["created_at"],reverse=True)
@@ -3557,7 +3557,7 @@ def backup_catalog_action(payload):
         if active_source_job() or active_destination_transaction():
             raise AppError("Another operation is active or requires recovery",409)
         action=payload.get("action")
-        if action not in {"verify","delete"}:
+        if action not in {"verify","delete","pin","unpin"}:
             raise AppError("Invalid backup action",400)
         root=str(payload.get("root") or "")
         matches=[v for v in backup_catalog(root) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
@@ -3565,37 +3565,194 @@ def backup_catalog_action(payload):
             raise AppError("Backup version not found",404)
         version=matches[0]
         folder=host_to_local(version["path"])
+        if action in {"pin","unpin"}:
+            pins=backup_pins()
+            if action=="pin": pins.add(version["id"])
+            else: pins.discard(version["id"])
+            atomic_write_json(pin_file(),sorted(pins))
+            return {"ok":True,"status":action}
         if action=="verify":
             verify_backup_folder(folder)
             return {"ok":True,"status":"verified"}
         if payload.get("confirmed") is not True:
             raise AppError("Deletion requires confirmation",400)
-        if any(job.get("status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
-            raise AppError("Incomplete backup group is protected",409)
-        # Group references must never silently become invalid.
-        group=folder.parent.parent / "_backup_groups" / (folder.name+".json")
-        if group.is_symlink():
-            raise AppError("Unsafe group manifest",409)
-        if group.is_file():
-            data=json.loads(group.read_text())
-            if len(data.get("versions",[]))>1:
-                raise AppError("This backup belongs to a multi-container group; individual deletion is blocked in this beta",409)
-        # Remove only recognized backup contents; reject unexpected files or nested mounts.
-        m=verify_backup_folder(folder)
-        expected={x["name"] for x in m["files"]}|{"manifest.json","checksums.sha256"}
-        actual=set()
-        for file in folder.rglob("*"):
-            if file.is_symlink():
-                raise AppError("Unexpected symlink in backup folder",409)
-            if file.is_file():
-                actual.add(str(file.relative_to(folder)))
-        if actual!=expected:
-            raise AppError("Unexpected files in backup folder; refusing deletion",409)
-        assert_no_nested_mounts(folder)
-        shutil.rmtree(folder)
-        if group.is_file():
-            group.unlink()
-        return {"ok":True,"status":"deleted"}
+        return delete_backup_version(version)
+
+
+def delete_backup_version(version):
+    if version["id"] in backup_pins():
+        raise AppError("Protected backup version; unpin it first",409)
+    folder=host_to_local(version["path"])
+    if any(job.get("status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
+        raise AppError("Incomplete backup group is protected",409)
+    # Group references must never silently become invalid.
+    group=folder.parent.parent / "_backup_groups" / (folder.name+".json")
+    if group.is_symlink():
+        raise AppError("Unsafe group manifest",409)
+    if group.is_file():
+        data=json.loads(group.read_text())
+        if len(data.get("versions",[]))>1:
+            raise AppError("This backup belongs to a multi-container group; individual deletion is blocked in this beta",409)
+    # Remove only recognized backup contents; reject unexpected files or nested mounts.
+    m=verify_backup_folder(folder)
+    expected={x["name"] for x in m["files"]}|{"manifest.json","checksums.sha256"}
+    actual=set()
+    for file in folder.rglob("*"):
+        if file.is_symlink():
+            raise AppError("Unexpected symlink in backup folder",409)
+        if file.is_file():
+            actual.add(str(file.relative_to(folder)))
+    if actual!=expected:
+        raise AppError("Unexpected files in backup folder; refusing deletion",409)
+    assert_no_nested_mounts(folder)
+    shutil.rmtree(folder)
+    if group.is_file():
+        group.unlink()
+    return {"ok":True,"status":"deleted"}
+
+
+# ---------- local backup scheduling ----------
+SCHEDULE_LOCK = threading.RLock()
+
+
+def schedule_file():
+    return DATA_DIR / "backup-schedules.json"
+
+
+def load_schedules():
+    with SCHEDULE_LOCK:
+        path = schedule_file()
+        return json.loads(path.read_text()) if path.exists() else []
+
+
+def save_schedules(items):
+    with SCHEDULE_LOCK:
+        atomic_write_json(schedule_file(), items)
+
+
+def schedule_due(profile, now):
+    # UTC avoids duplicate or missing executions at daylight-saving transitions.
+    hour, minute = map(int, profile["time"].split(":"))
+    if now.hour != hour or now.minute != minute:
+        return False
+    if profile["frequency"] == "weekly" and now.weekday() != profile["weekday"]:
+        return False
+    if profile["frequency"] == "monthly" and now.day != profile["monthday"]:
+        return False
+    return profile.get("last_slot") != now.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def schedule_action(payload):
+    with SCHEDULE_LOCK:
+        profiles = load_schedules()
+        action = payload.get("action")
+        pid = str(payload.get("id") or "")
+        existing = next((p for p in profiles if p["id"] == pid), None)
+        if action in {"delete", "toggle"}:
+            if not existing:
+                raise AppError("Schedule not found",404)
+            if action == "delete":
+                profiles.remove(existing)
+            else:
+                existing["enabled"] = not existing["enabled"]
+        elif action == "create":
+            name = str(payload.get("name") or "").strip()[:100]
+            frequency = payload.get("frequency")
+            time_value = str(payload.get("time") or "")
+            if not name or frequency not in {"daily","weekly","monthly"} or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",time_value):
+                raise AppError("Invalid schedule name, frequency or UTC time",400)
+            try:
+                weekday = int(payload.get("weekday",0))
+                monthday = int(payload.get("monthday",1))
+                keep = int(payload.get("keep",5))
+            except (ValueError,TypeError):
+                raise AppError("Invalid retention or schedule day",400)
+            if not 0<=weekday<=6 or not 1<=monthday<=28 or not 1<=keep<=365:
+                raise AppError("Invalid retention or schedule day",400)
+            plan={"container_ids":payload.get("container_ids"),"path":str(payload.get("path") or ""),"exact_images":payload.get("exact_images") is True,"destination_server_id":load_state()["server_id"]}
+            _, containers=backup_plan(plan)
+            if len(profiles)>=100:
+                raise AppError("Schedule limit reached",409)
+            profiles.append({"id":str(uuid.uuid4()),"name":name,"frequency":frequency,"time":time_value,"weekday":weekday,"monthday":monthday,"keep":keep,"enabled":False,"plan":plan,"containers":[p["name"] for p in containers],"last_slot":"","last_result":"Created; enable when ready"})
+        else:
+            raise AppError("Invalid schedule action",400)
+        save_schedules(profiles)
+        return profiles
+
+
+def schedule_tick(now):
+    # Mark the slot before starting to avoid a duplicate after a crash.
+    with SCHEDULE_LOCK:
+        profiles=load_schedules()
+        due=[p for p in profiles if p["enabled"] and schedule_due(p,now)]
+        for p in due:
+            p["last_slot"]=now.strftime("%Y-%m-%dT%H:%MZ")
+            p["last_result"]="Attempting backup"
+        if due:
+            save_schedules(profiles)
+    for profile in due:
+        try:
+            job=start_backup({**profile["plan"],"schedule_id":profile["id"],"retention_keep":profile["keep"]})
+            result="Started "+job["id"]
+        except Exception as exc:
+            result="Skipped: "+str(exc)
+        with SCHEDULE_LOCK:
+            profiles=load_schedules()
+            for p in profiles:
+                if p["id"]==profile["id"]:
+                    p["last_result"]=result
+            save_schedules(profiles)
+
+
+def schedule_loop():
+    while True:
+        try:
+            schedule_tick(datetime.now(timezone.utc))
+        except Exception:
+            LOG.exception("Backup scheduler failed")
+        time.sleep(15)
+
+
+def pin_file():
+    return DATA_DIR / "backup-pins.json"
+
+
+def backup_pins():
+    path=pin_file()
+    return set(json.loads(path.read_text())) if path.exists() else set()
+
+
+def backup_retention(job,payload):
+    # Only run after publishing a verified new version. Single-container groups
+    # are deliberately the only eligible automatic deletion targets in this beta.
+    keep=payload.get("retention_keep")
+    if not isinstance(keep,int) or not 1<=keep<=365:
+        return
+    if len(job.get("versions",[]))!=1:
+        job["retention_result"]="Skipped: multi-container group protected"
+        return
+    new=job["versions"][0]
+    catalog=backup_catalog(job["backup_root"])
+    fresh=next((v for v in catalog if v["id"]==new["id"]),None)
+    if not fresh:
+        return
+    candidates=[v for v in catalog if v["server_id"]==fresh["server_id"] and v["container_name"]==fresh["container_name"]]
+    # Never prune backups from other manual/scheduled profiles: only versions
+    # explicitly created by the same profile qualify.
+    owned={v["id"] for old in backup_records() if old.get("status")=="completed" and old.get("schedule_id")==payload.get("schedule_id") for v in old.get("versions",[])}
+    owned.add(new["id"])
+    candidates=[v for v in candidates if v["id"] in owned]
+    removed=0
+    warnings=[]
+    for v in candidates[keep:]:
+        if v["id"]==new["id"] or v["id"] in backup_pins():
+            continue
+        try:
+            delete_backup_version(v)
+            removed+=1
+        except Exception as exc:
+            warnings.append(str(exc))
+    job["retention_result"]=f"Removed {removed} old versions"+("; "+ "; ".join(warnings) if warnings else "")
 
 
 def backup_worker(job, payload):
@@ -3688,7 +3845,12 @@ def backup_worker(job, payload):
             backup_save(job)
         atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"]})
         stage.rmdir()
-        job.update(status="completed",phase="completed",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
+        job.update(phase="retention",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
+        try:
+            backup_retention(job,payload)
+        except Exception as exc:
+            job["retention_result"]="Retention skipped: "+str(exc)
+        job.update(status="completed",phase="completed")
     except Exception as exc:
         errors = backup_recover_runtime(job)
         job.update(status="recovery_required" if errors else "failed",phase="failed",error=str(exc),recovery_errors=errors)
@@ -3711,7 +3873,7 @@ def start_backup(payload):
         if payload.get("destination_server_id") != load_state()["server_id"]:
             raise AppError("Remote backup storage is not enabled in this foundation build",409)
         backup_plan(payload)
-        job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"]}
+        job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
         backup_save(job)
         threading.Thread(target=backup_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
@@ -4052,6 +4214,8 @@ class Handler(BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(parsed.query)
                 server_id = (query.get("server_id") or [load_state()["server_id"]])[0]
                 self._json(200, get_server_images(server_id))
+            elif path == "/api/backups/schedules":
+                self._json(200,{"schedules":load_schedules()})
             elif path == "/api/backups/catalog":
                 query=urllib.parse.parse_qs(parsed.query)
                 self._json(200,{"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
@@ -4173,6 +4337,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, delete_history_jobs(payload.get("category"), payload.get("job_ids")))
             elif path == "/api/jobs/clear-logs":
                 raise AppError("Use the new status-specific history deletion controls", 409)
+            elif path == "/api/backups/schedules":
+                self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/plan":
@@ -4681,6 +4847,7 @@ def initialize() -> None:
 
 def main() -> None:
     initialize()
+    threading.Thread(target=schedule_loop,daemon=True,name="backup-scheduler").start()
     if not APP_PASSWORD:
         LOG.warning("APP_PASSWORD is empty; web login is disabled until a password is configured")
     state = load_state()
