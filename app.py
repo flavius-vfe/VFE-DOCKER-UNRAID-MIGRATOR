@@ -41,7 +41,7 @@ from typing import Any
 from xml.dom import minidom
 
 APP_NAME = "VFE Docker Unraid Migrator"
-APP_VERSION = "0.0.2"
+APP_VERSION = "0.0.3"
 # The CI-built beta image sets this environment variable; stable defaults are unchanged.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 8

@@ -1,10 +1,10 @@
 FROM python:3.12-alpine
 
-ARG APP_VERSION=0.0.2
+ARG APP_VERSION=0.0.3
 LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.title="VFE Docker Unraid Migrator" \
-      org.opencontainers.image.description="Move one Docker container and its persistent data between two paired Unraid servers" \
+      org.opencontainers.image.title="VFE Docker Backup & Migration Manager" \
+      org.opencontainers.image.description="Docker migration, backup and disaster recovery for Unraid" \
       org.opencontainers.image.version="${APP_VERSION}" \
       net.unraid.docker.icon="https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png"
 
@@ -18,8 +18,8 @@ COPY web /app/web
 RUN chmod 0755 /app/app.py && python -m compileall -q /app
 
 ENV VFE_BUILD_VERSION=${APP_VERSION} \
-    WEB_PORT=8210 \
-    RSYNC_PORT=8211 \
+    WEB_PORT=8230 \
+    RSYNC_PORT=8231 \
     BIND_ADDRESS=0.0.0.0 \
     DOCKER_HOST=unix:///var/run/docker.sock \
     DATA_DIR=/data \

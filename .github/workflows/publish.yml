@@ -1,7 +1,7 @@
 name: Publish Docker Image
 on:
   push:
-    tags: ['v*']
+    tags: ['v0.0.3']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,14 +18,14 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^APP_VERSION = "\([^"]*\)"$/\1/p' app.py)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" == "0.0.3" ]]
           if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "Tag $GITHUB_REF_NAME does not match app version v$version" >&2
             exit 1
           fi
           grep -Fx "ARG APP_VERSION=$version" Dockerfile
-          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-migrator.xml
-          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-migrator.xml</TemplateURL>" templates/my-vfe-docker-unraid-migrator.xml
+          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-migrator-v003-beta.xml
+          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-migrator-v003-beta.xml</TemplateURL>" templates/my-vfe-docker-unraid-migrator-v003-beta.xml
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build release image
         env:
@@ -54,8 +54,23 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: '1'
       - name: Publish validated version
         if: github.event_name == 'push'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: docker push "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION"
+        run: |
+          set -euo pipefail
+          image="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION"
+          if docker manifest inspect "$image" >/dev/null 2>manifest-error.txt; then
+            echo "Refusing to overwrite existing release" >&2; exit 1
+          fi
+          grep -Ei "manifest unknown|no such manifest|MANIFEST_UNKNOWN" manifest-error.txt || exit 1
+          docker push "$image"
+          docker manifest inspect "$image" >/dev/null
