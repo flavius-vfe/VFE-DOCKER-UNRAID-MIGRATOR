@@ -3804,12 +3804,16 @@ def remote_backup_active():
     return False
 
 
-def remote_backup_root(path):
+def remote_backup_root(path, create=False):
     if not isinstance(path,str) or not path.startswith("/mnt/"):
         raise AppError("Remote backup requires a dedicated /mnt storage folder",400)
     root=host_to_local(path)
-    if not root.is_dir():
-        raise AppError("Create the destination backup directory before transfer",409)
+    if root.exists() and not root.is_dir():
+        raise AppError("Destination backup path is not a directory",409)
+    # Never create a missing disk or pool name under /mnt.
+    parts=Path(os.path.normpath(path)).parts
+    if len(parts)<4 or parts[1]!="mnt" or not (HOST_PREFIX / "mnt" / parts[2]).is_dir():
+        raise AppError("Destination storage disk or pool is unavailable",409)
     if any(part.startswith((".vfe-",".partial-")) for part in root.parts):
         raise AppError("Protected storage path",409)
     # A backup repository must not be inside a workload's storage.
@@ -3822,10 +3826,22 @@ def remote_backup_root(path):
                 continue
             if source.startswith("/") and paths_overlap(root,HOST_PREFIX/source.lstrip("/")):
                 raise AppError("Backup repository overlaps container storage: "+container_summary(c)["name"],409)
+    if create:
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        root=host_to_local(path)
+        if not root.is_dir():
+            raise AppError("Destination backup directory could not be created",409)
     return root
 
 
 def remote_backup_endpoint(path,payload,peer_id,peer):
+    if path=="/peer/backup/preflight":
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Destination is busy or requires recovery",409)
+        root=remote_backup_root(payload.get("root"),create=True)
+        if not os.access(root,os.W_OK):
+            raise AppError("Destination backup folder is not writable",409)
+        return {"ok":True,"root":destination_host_path(root),"free_bytes":shutil.disk_usage(root).free}
     job_id=str(payload.get("job_id") or "")
     journal=remote_backup_journal(job_id)
     tx=json.loads(journal.read_text()) if journal.exists() else None
@@ -3836,7 +3852,7 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
             raise AppError("Remote backup ID already reserved",409)
         if active_source_job() or active_destination_transaction():
             raise AppError("Destination is busy or requires recovery",409)
-        root=remote_backup_root(payload.get("root"))
+        root=remote_backup_root(payload.get("root"),create=True)
         server=backup_server_dir(root,{"server_id":peer_id,"server_name":str(peer.get("server_name") or peer_id)})
         stage=safe_backup_child(server,".partial-remote-"+job_id)
         stage.mkdir(mode=0o700)
@@ -3850,7 +3866,8 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
             raise
     if not tx:
         if path=="/peer/backup/abort":
-            return {"ok":True,"status":"unknown"}
+            atomic_write_json(journal,{"job_id":job_id,"peer_id":peer_id,"status":"aborted","versions":[]})
+            return {"ok":True,"status":"aborted"}
         raise AppError("Remote backup is not reserved",409)
     if tx["status"]=="completed":
         return {"ok":True,"status":"completed","versions":tx["versions"]}
@@ -4057,7 +4074,7 @@ def backup_worker(job, payload):
         stage.rmdir()
         job.update(phase="retention",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
         if payload.get("destination_server_id")!=server["server_id"]:
-            job.update(phase="remote_transfer",remote_status="transferring")
+            job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"])
             backup_save(job)
             replicate_backup(job,payload,server_dir,stamp)
         try:
@@ -4090,6 +4107,7 @@ def start_backup(payload):
                 raise AppError("Select a remote backup storage folder",400)
             if payload.get("remote_confirmed") is not True:
                 raise AppError("Remote backup requires trusted LAN confirmation",400)
+            signed_peer_json(payload["destination_server_id"],"/peer/backup/preflight","POST",{"root":payload["remote_path"]},timeout=60)
         backup_plan(payload)
         job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
         backup_save(job)
@@ -4195,14 +4213,18 @@ def restore_plan(payload):
     version = matches[0]
     folder = host_to_local(version["path"])
     manifest = verify_backup_folder(folder)
-    if manifest["server_id"] != load_state()["server_id"]:
-        raise AppError("This beta restores only to the original source server",409)
+    cross_server=manifest["server_id"] != load_state()["server_id"]
+    if cross_server:
+        get_peer(manifest["server_id"])
     existing = find_container_by_name(manifest["container_name"])
+    if cross_server and existing:
+        raise AppError("Cross-server recovery requires an unused container name; existing containers will not be overwritten",409)
     client = DockerClient()
     recreate = not existing
     cid = existing["Id"] if existing else ""
     info = client.inspect_container(cid) if existing else json.loads(safe_backup_child(folder,"container.json").read_text())
     info["_restore_recreate"] = recreate
+    info["_restore_cross_server"] = cross_server
     if recreate:
         validate_recreate_config(info, manifest, folder, client)
     if is_self_container(cid) or agent_inspect(info):
@@ -4226,6 +4248,10 @@ def restore_plan(payload):
             continue
         seen.add(source)
         local=host_to_local(source)
+        if cross_server and local.exists():
+            # Do not overwrite unrelated destination storage. An empty named volume may be explicitly prepared.
+            if kind!="volume" or not local.is_dir() or any(local.iterdir()):
+                raise AppError("Cross-server recovery requires unused destination storage: "+source,409)
         if (local.exists() and not local.is_dir()) or (not local.exists() and (not recreate or kind=="volume")) or local.is_symlink() or os.path.ismount(local):
             raise AppError("Restore requires an existing ordinary directory: "+source,409)
         assert_no_nested_mounts(local)
@@ -4360,6 +4386,9 @@ def restore_worker(job,payload):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         version,folder,info,items=restore_plan(payload)
         recreate=info.get("_restore_recreate",False)
+        cross_server=info.get("_restore_cross_server",False)
+        if cross_server and payload.get("cross_server_confirmed") is not True:
+            raise AppError("Cross-server recovery requires explicit approval",409)
         manifest=verify_backup_folder(folder)
         cid=info["Id"] if not recreate else ""
         client=DockerClient()
@@ -4429,7 +4458,9 @@ def restore_worker(job,payload):
             backup_save(job)
             cid=client.create_container(manifest["container_name"],recreate_payload(info,manifest,job["id"]))
             job["created_container"]=cid
-            job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
+            job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")) and not cross_server,"restart":{"Name":"no","MaximumRetryCount":0} if cross_server else ((info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"})}]
+            if cross_server:
+                job["recovery_note"]="Recovered container is stopped with restart disabled. Confirm original source is fenced before manually starting. Unraid autostart must remain disabled."
             backup_save(job)
         job["phase"]="validating"
         backup_save(job)
@@ -4463,6 +4494,8 @@ def start_restore(payload):
         if payload.get("confirmed") is not True:
             raise AppError("Restore requires explicit confirmation",400)
         version,folder,info,items=restore_plan(payload)
+        if info.get("_restore_cross_server") and payload.get("cross_server_confirmed") is not True:
+            raise AppError("Cross-server recovery requires explicit approval",409)
         job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
         backup_save(job)
         threading.Thread(target=restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
@@ -4739,7 +4772,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/start":
@@ -4800,7 +4833,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
         job_id = str(payload.get("job_id") or "")
         peer_id = self.headers.get("X-Migrator-Peer", "")
-        if path in {"/peer/backup/reserve","/peer/backup/commit","/peer/backup/abort"}:
+        if path in {"/peer/backup/preflight","/peer/backup/reserve","/peer/backup/commit","/peer/backup/abort"}:
             self._json(200,remote_backup_endpoint(path,payload,peer_id,peer))
             return
         if path == "/peer/job/reserve":

@@ -120,3 +120,24 @@ class BackupTests(unittest.TestCase):
         info={"Config":{},"HostConfig":{"NetworkMode":"bridge"},"Mounts":[{"Type":"bind","Source":"/lib/modules","Destination":"/lib/modules","RW":True}]}
         result=m.recreate_payload(info,{"image_id":image},"job")
         self.assertEqual(result["HostConfig"]["Binds"],["/lib/modules:/lib/modules:ro"])
+
+    def test_remote_root_creates_only_under_existing_pool(self):
+        from unittest.mock import MagicMock
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"mnt/user").mkdir(parents=True)
+            client=MagicMock()
+            client.containers.return_value=[]
+            with patch.object(m,"HOST_PREFIX",root), patch.object(m,"DockerClient",return_value=client):
+                folder=m.remote_backup_root("/mnt/user/backups/docker",create=True)
+                self.assertTrue(folder.is_dir())
+                with self.assertRaises(m.AppError):
+                    m.remote_backup_root("/mnt/missing/backups/docker",create=True)
+                self.assertFalse((root/"mnt/missing").exists())
+    def test_remote_abort_unknown_creates_tombstone(self):
+        import uuid
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m,"DATA_DIR",Path(tmp)):
+            job=str(uuid.uuid4())
+            result=m.remote_backup_endpoint("/peer/backup/abort",{"job_id":job},"peer",{})
+            self.assertEqual(result["status"],"aborted")
+            self.assertTrue(m.remote_backup_journal(job).is_file())

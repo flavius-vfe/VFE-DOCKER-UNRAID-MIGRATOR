@@ -983,7 +983,7 @@ async function loadBackupHistory(){
   await loadBackupCatalog();
   try{
     const result=await api("/api/backups");
-    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml((j.archive_path||j.error||"")+(j.remote_status?" · Remote: "+j.remote_status:"")+(j.remote_error?" · "+j.remote_error:""))+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
+    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+(j.status==="completed"&&j.remote_status&&j.remote_status!=="completed"?"Local completed / remote "+j.remote_status:j.status))+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml((j.archive_path||j.error||"")+(j.remote_status?" · Remote: "+j.remote_status:"")+(j.remote_error?" · "+j.remote_error:"")+(j.recovery_note?" · "+j.recovery_note:""))+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
   }catch(e){flash(e.message,"bad");}
 }
 $("backupRefresh").onclick=loadBackupHistory;
@@ -1046,9 +1046,10 @@ async function restoreBackupVersion(id){
   try{
     const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
+    if(plan.cross_server&&!confirm("Recover this backup on this server? The recovered container will remain STOPPED with Docker restart disabled. Disable Unraid autostart and confirm the original is offline before manually starting."))return;
     if(plan.recreate&&plan.socket&&!confirm("Reconnect the archived Docker socket mount? This grants host-level Docker control."))return;
     if(plan.recreate&&plan.modules&&!confirm("Reconnect the host kernel modules at /lib/modules as read-only? The modules are not restored from backup."))return;
-    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules})});
+    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server})});
     flash("Restore started. Check backup operations for progress.");
     await loadBackupHistory();
   }catch(e){flash(e.message,"bad");}
