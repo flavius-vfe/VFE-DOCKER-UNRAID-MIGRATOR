@@ -240,3 +240,20 @@ class ImagePeerCompatibilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClearHistoryLogsTests(unittest.TestCase):
+    def test_only_terminal_logs_are_cleared(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for status in ("completed", "failed", "rolled_back", "running", "queued", "recovery_required"):
+                (root / (status + ".json")).write_text(json.dumps({"id":status,"status":status,"logs":[{"message":"sample"}],"plan":{"keep_source_container":True}}))
+            with patch.object(m, "JOBS_DIR", root), patch.object(m, "JOB_THREADS", {}):
+                result = m.clear_migration_logs()
+            self.assertEqual(result["cleared_messages"], 3)
+            self.assertEqual(result["protected_jobs"], 3)
+            for status in ("completed", "failed", "rolled_back", "running", "queued", "recovery_required"):
+                job = json.loads((root / (status + ".json")).read_text())
+                self.assertEqual(job["plan"], {"keep_source_container":True})
+                self.assertEqual(len(job["logs"]), 0 if status in ("completed", "failed", "rolled_back") else 1)

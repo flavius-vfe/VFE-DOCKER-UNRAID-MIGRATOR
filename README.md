@@ -56,3 +56,7 @@ Update both agents together (protocol 8). The beta tag is intentionally reused f
 Image discovery: every analyzed container displays its actual installed source image, size, matching destination image and per-method availability. Advanced tags are collapsed by default. Refresh checks before preflight after changing the image reference. Registry manifest checks do not guarantee architecture compatibility or eventual download permission.
 
 Image check troubleshooting: available methods are green, missing references red, and network/authentication problems amber. If a peer lacks the new discovery endpoint, the UI identifies that server and falls back to authenticated inventory checks where possible. Registry availability remains unverified on older destination agents; force-update both agents.
+
+### Branding and history logs
+
+The supplied VFE shield SVG and 64-pixel PNG are bundled in the WebUI. Migration history includes **Clear all logs**, which permanently clears stored messages for terminal jobs on the current agent while preserving job/rollback metadata and protecting active and recovery-required jobs. Repeat on the other server to clear its logs. Docker daemon stdout logs and transaction journals are not deleted.

@@ -13,7 +13,7 @@
   <Category>Tools:Backup:</Category>
   <WebUI>http://[IP]:[PORT:8210]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml</TemplateURL>
-  <Icon/>
+  <Icon>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/web/icons/icon-64.png</Icon>
   <ExtraParams>--restart=unless-stopped</ExtraParams>
   <PostArgs/>
   <CPUset/>

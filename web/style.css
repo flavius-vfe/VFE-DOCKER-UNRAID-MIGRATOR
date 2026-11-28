@@ -228,3 +228,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 .image-mode-option[data-availability="authentication"], .image-mode-option[data-availability="unreachable"] { border-color:#b99040; background:rgba(180,130,40,.10); }
 .image-mode-option[data-availability="authentication"] .image-availability, .image-mode-option[data-availability="unreachable"] .image-availability { color:#f5c56b; }
 .image-mode-option:has(input:checked) { outline:2px solid var(--accent); outline-offset:2px; }
+
+.brand-mark.vfe-logo { background:transparent; border:0; box-shadow:none; display:grid; place-items:center; }
+.vfe-logo img { display:block; width:100%; height:100%; object-fit:contain; }
+.history-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }

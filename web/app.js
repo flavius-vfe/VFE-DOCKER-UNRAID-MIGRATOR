@@ -864,6 +864,18 @@ qsa("[data-go]").forEach((button) => button.onclick = () => showView(button.data
 $("mobileMenu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
 $("refreshServers").onclick = loadServers;
 $("refreshJobs").onclick = () => loadJobs();
+$("clearHistoryLogs").onclick = async () => {
+  if (!confirm("Permanently clear stored migration log messages on this agent? Active and recovery-required jobs, history records and rollback data will be kept. To clear remote source logs, open the other agent and repeat.")) return;
+  const button = $("clearHistoryLogs");
+  button.disabled = true;
+  button.textContent = "Clearing…";
+  try {
+    const result = await api("/api/jobs/clear-logs", {method:"POST", body:"{}"});
+    flash("Cleared "+result.cleared_messages+" log messages from "+result.cleared_jobs+" jobs. Protected jobs: "+result.protected_jobs+".");
+    await loadJobs();
+  } catch(error) { flash(error.message,"bad"); }
+  finally { button.disabled = false; button.textContent = "Clear all logs"; }
+};
 
 $("generatePairCode").onclick = async () => {
   try {

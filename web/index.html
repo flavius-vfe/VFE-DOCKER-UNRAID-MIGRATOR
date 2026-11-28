@@ -4,12 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VFE Docker Unraid Migrator 0.0.2</title>
+  <link rel="icon" type="image/svg+xml" href="/icons/icon-source.svg">
+  <link rel="alternate icon" type="image/png" href="/icons/icon-64.png">
+  <link rel="apple-touch-icon" href="/icons/icon-64.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <section id="loginView" class="login-shell hidden">
     <form id="loginForm" class="login-card">
-      <div class="brand-mark">↔</div>
+      <div class="brand-mark vfe-logo"><img src="/icons/icon-source.svg" alt="VFE"></div>
       <p class="eyebrow">UNRAID LAN MIGRATION</p>
       <h1>VFE Docker Unraid Migrator</h1>
       <p class="muted">Sign in to manage paired servers and migrations.</p>
@@ -22,7 +25,7 @@
 
   <div id="appView" class="app hidden">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark small">↔</span><div><strong>VFE Docker Unraid Migrator</strong><small>Bidirectional LAN transfer</small></div></div>
+      <div class="brand"><span class="brand-mark small vfe-logo"><img src="/icons/icon-source.svg" alt="VFE"></span><div><strong>VFE Docker Unraid Migrator</strong><small>Bidirectional LAN transfer</small></div></div>
       <nav>
         <button class="nav-link active" data-view="dashboard">Overview</button>
         <button class="nav-link" data-view="migrate">New migration</button>
@@ -194,7 +197,7 @@
       </section>
 
       <section id="view-jobs" class="view">
-        <div class="panel-head page-head"><div><h3>Migration history</h3><p>Jobs initiated by this agent and local source jobs.</p></div><button id="refreshJobs" class="secondary">Refresh</button></div>
+        <div class="panel-head page-head"><div><h3>Migration history</h3><p>Jobs initiated by this agent and local source jobs.</p></div><div class="history-actions"><button id="clearHistoryLogs" class="danger" type="button">Clear all logs</button><button id="refreshJobs" class="secondary">Refresh</button></div></div>
         <div id="jobsList" class="jobs-grid"></div>
       </section>
     </main>

@@ -2305,6 +2305,32 @@ def job_log(job_id: str, message: str) -> None:
     LOG.info("job=%s %s", job_id, message)
 
 
+def clear_migration_logs(job_ids=None):
+    """Clear terminal job log messages, retaining rollback and recovery metadata."""
+    cleared = 0
+    messages = 0
+    protected = 0
+    allowed = {"completed", "failed", "rolled_back"}
+    with MIGRATION_START_LOCK, JOBS_LOCK:
+        paths = list(JOBS_DIR.glob("*.json")) if job_ids is None else [job_path(job_id) for job_id in job_ids]
+        for path in paths:
+            if not path.is_file():
+                continue
+            job = json.loads(path.read_text(encoding="utf-8"))
+            thread = JOB_THREADS.get(job.get("id"))
+            if job.get("status") not in allowed or (thread and thread.is_alive()):
+                protected += 1
+                continue
+            count = len(job.get("logs") or [])
+            if count:
+                job["logs"] = []
+                job["logs_cleared_at"] = utc_now()
+                atomic_write_json(path, job)
+                messages += count
+                cleared += 1
+    return {"cleared_jobs": cleared, "cleared_messages": messages, "protected_jobs": protected}
+
+
 def list_jobs() -> list[dict[str, Any]]:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     result = []
@@ -3392,7 +3418,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/healthz":
                 self._json(200, {"ok": True, "version": APP_VERSION})
                 return
-            if path in {"/", "/app.js", "/style.css"}:
+            if path in {"/", "/app.js", "/style.css", "/icons/icon-source.svg", "/icons/icon-64.png"}:
                 self._serve_static(path)
                 return
             if path.startswith("/peer/"):
@@ -3548,6 +3574,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
+            elif path == "/api/jobs/clear-logs":
+                self._json(200, clear_migration_logs())
             elif path == "/api/image/check":
                 self._json(200, check_images_on_servers(payload))
             elif path == "/api/preflight":
