@@ -979,7 +979,7 @@ async function loadBackupHistory(){
   await loadBackupCatalog();
   try{
     const result=await api("/api/backups");
-    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml(j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml(j.archive_path||j.error||"")+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
+    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml(j.archive_path||j.error||"")+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
   }catch(e){flash(e.message,"bad");}
 }
 $("backupRefresh").onclick=loadBackupHistory;
@@ -1011,7 +1011,8 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(v.created_at)+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml(catalogVerified.get(v.id)||"Not reverified")+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml(catalogVerified.get(v.id)||"Not reverified")+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  qsa(".backup-restore").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id));
   qsa(".backup-verify").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"verify"));
   qsa(".backup-delete").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"delete"));
 }
@@ -1029,3 +1030,16 @@ async function backupCatalogAction(id,action){
 }
 $("backupDiscover").onclick=loadBackupCatalog;
 $("backupSearch").oninput=renderBackupCatalog;
+
+async function restoreBackupVersion(id){
+  const v=catalogVersions.find(x=>x.id===id);
+  if(!v)return;
+  const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
+  try{
+    const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
+    if(!confirm("Restore "+plan.container+" to its original bind mounts? Existing data will be replaced and original directories retained for rollback. Paths: "+plan.paths.join(", ")))return;
+    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true})});
+    flash("Restore started. Check backup operations for progress.");
+    await loadBackupHistory();
+  }catch(e){flash(e.message,"bad");}
+}

@@ -39,3 +39,17 @@ class BackupTests(unittest.TestCase):
             (p/"manifest.json").write_text(json.dumps({"format":"vfe-docker-backup","schema":2,"files":[{"name":"../escape","bytes":0,"sha256":""}]}))
             with self.assertRaises(m.AppError):
                 m.verify_backup_folder(p)
+
+    def test_restore_rejects_traversal_and_symlinks(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            for name,kind in [("../escape",tarfile.REGTYPE),("app/link",tarfile.SYMTYPE)]:
+                archive=p/"bad.tar.gz"
+                with tarfile.open(archive,"w:gz") as t:
+                    info=tarfile.TarInfo(name)
+                    info.type=kind
+                    info.linkname="/etc"
+                    t.addfile(info)
+                with self.assertRaises(m.AppError):
+                    m.extract_restore_archive(archive,p,"app")

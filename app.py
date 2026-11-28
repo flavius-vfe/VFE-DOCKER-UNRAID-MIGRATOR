@@ -3717,9 +3717,208 @@ def start_backup(payload):
         return job
 
 
+# Local in-place restore: existing container and matching bind mounts only.
+def restore_plan(payload):
+    matches = [v for v in backup_catalog(str(payload.get("root") or "")) if v["id"] == payload.get("id") and v["path"] == payload.get("path")]
+    if len(matches) != 1:
+        raise AppError("Backup version not found",404)
+    version = matches[0]
+    folder = host_to_local(version["path"])
+    manifest = verify_backup_folder(folder)
+    if manifest["server_id"] != load_state()["server_id"]:
+        raise AppError("This beta restores only to the original source server",409)
+    existing = find_container_by_name(manifest["container_name"])
+    if not existing:
+        raise AppError("Original container is missing; recreation is not supported in this beta",409)
+    cid = existing["Id"]
+    client = DockerClient()
+    info = client.inspect_container(cid)
+    if is_self_container(cid) or agent_inspect(info):
+        raise AppError("Cannot restore the agent",409)
+    if info.get("Image") != manifest.get("image_id"):
+        raise AppError("Current image differs from backup image; use the original image before restoring",409)
+    if (info.get("Config") or {}).get("Labels",{}).get("com.docker.compose.project") or str((info.get("HostConfig") or {}).get("NetworkMode") or "").startswith("container:"):
+        raise AppError("Dependency-managed containers are not supported",409)
+    current = {(m.get("Source"),m.get("Destination"),m.get("Type")) for m in info.get("Mounts",[])}
+    items=[]
+    seen=set()
+    for m in manifest["mounts"]:
+        source=m["source"]
+        if m["type"]!="bind" or (source,m["target"],"bind") not in current:
+            raise AppError("Only unchanged bind mounts are supported by this restore beta",409)
+        if source in seen:
+            continue
+        seen.add(source)
+        local=host_to_local(source)
+        if not local.is_dir() or local.is_symlink() or os.path.ismount(local):
+            raise AppError("Restore requires an existing ordinary directory: "+source,409)
+        assert_no_nested_mounts(local)
+        if paths_overlap(local,folder) or any(paths_overlap(local,host_to_local(x["source"])) for x in items):
+            raise AppError("Overlapping restore storage",409)
+        items.append({"source":source,"archive":m["archive"]})
+    if not items:
+        raise AppError("No restorable bind mounts",409)
+    for other in client.containers():
+        if other["Id"]==cid:
+            continue
+        oi=client.inspect_container(other["Id"])
+        mode=str((oi.get("HostConfig") or {}).get("NetworkMode") or "")
+        if mode.startswith("container:") and mode.split(":",1)[1] in {cid,cid[:12],manifest["container_name"]}:
+            raise AppError("Another container depends on the restore target",409)
+        for mount in oi.get("Mounts",[]):
+            source=str(mount.get("Source") or "")
+            if agent_inspect(oi) and (source,mount.get("Destination")) in {("/mnt","/host/mnt"),("/var/lib/docker/volumes","/host/var/lib/docker/volumes")}:
+                continue
+            if source.startswith("/") and any(paths_overlap(HOST_PREFIX/source.lstrip("/"),host_to_local(x["source"])) for x in items):
+                raise AppError("Restore storage shared with "+container_summary(other)["name"],409)
+    return version,folder,info,items
+
+
+def extract_restore_archive(archive, staging, expected_name):
+    import tarfile
+    # Strictly reject special files and links for this initial restore implementation.
+    with tarfile.open(archive,"r:gz") as tar:
+        names=set()
+        for member in tar:
+            path=Path(member.name)
+            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0]!=expected_name:
+                raise AppError("Unsafe archive entry: "+member.name,409)
+            if not (member.isdir() or member.isfile()) or getattr(member,"sparse",None):
+                raise AppError("Archive contains links or unsupported special files",409)
+            if str(path) in names:
+                raise AppError("Duplicate archive entry",409)
+            names.add(str(path))
+        # tarfile's data filter strips ownership and mode bits; GNU tar preserves them
+        # after the above validation, into a new private directory only.
+    subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-xzf",str(archive),"-C",str(staging)],check=True,timeout=TRANSFER_TIMEOUT)
+    if not (staging/expected_name).is_dir():
+        raise AppError("Archive root is not a directory",409)
+
+
+def restore_runtime(job):
+    client=DockerClient()
+    runtime=job.get("runtime",[])
+    if not runtime:
+        return
+    entry=runtime[0]
+    cid=entry["id"]
+    client.set_restart_policy(cid,entry["restart"])
+    if entry["running"]:
+        client.start_container(cid)
+        deadline=time.monotonic()+HEALTH_TIMEOUT
+        while time.monotonic()<deadline:
+            state=client.inspect_container(cid).get("State") or {}
+            if state.get("Running") and (state.get("Health") or {}).get("Status") in {None,"healthy"}:
+                return
+            time.sleep(2)
+        raise AppError("Restored container did not become healthy",500)
+
+
+def rollback_restore_job(job):
+    client=DockerClient()
+    if job.get("runtime"):
+        cid=job["runtime"][0]["id"]
+        client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
+        if (client.inspect_container(cid).get("State") or {}).get("Running"):
+            client.stop_container(cid)
+        if (client.inspect_container(cid).get("State") or {}).get("Running"):
+            raise AppError("Cannot confirm restore target stopped",409)
+    for item in reversed(job.get("restore_entries",[])):
+        local=host_to_local(item["source"])
+        original=local.parent/item["original"]
+        stage=local.parent/item["stage"]
+        if original.exists():
+            if original.is_symlink() or local.is_symlink():
+                raise AppError("Unsafe rollback path",409)
+            assert_no_nested_mounts(local)
+            if local.exists():
+                displaced=local.parent/(".vfe-restore-failed-"+job["id"]+"-"+item["index"])
+                if displaced.exists():
+                    raise AppError("Rollback displacement already exists",409)
+                local.rename(displaced)
+            original.rename(local)
+        elif not local.exists():
+            raise AppError("Original restore storage is missing",409)
+    restore_runtime(job)
+
+
+def restore_worker(job,payload):
+    import fcntl
+    lock=None
+    try:
+        lock=open("/host/var/lock/backup-unraid.lock","a")
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        version,folder,info,items=restore_plan(payload)
+        cid=info["Id"]
+        job.update(status="running",phase="staging",restore_entries=[],runtime=[])
+        backup_save(job)
+        for i,item in enumerate(items):
+            local=host_to_local(item["source"])
+            token=job["id"]+"-"+str(i)
+            stage=local.parent/(".vfe-restore-stage-"+token)
+            original=local.parent/(".vfe-restore-original-"+token)
+            if stage.exists() or original.exists():
+                raise AppError("Restore staging collision",409)
+            stage.mkdir(mode=0o700)
+            job["restore_entries"].append({"source":item["source"],"stage":stage.name,"original":original.name,"index":str(i)})
+            backup_save(job)
+            archive=folder
+            for part in Path(item["archive"]).parts:
+                archive=safe_backup_child(archive,part)
+            extract_restore_archive(archive,stage,local.name)
+        job["phase"]="stopping"
+        job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
+        backup_save(job)
+        client=DockerClient()
+        client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
+        if job["runtime"][0]["running"]:
+            client.stop_container(cid)
+        if (client.inspect_container(cid).get("State") or {}).get("Running"):
+            raise AppError("Restore target did not stop",409)
+        job["phase"]="restoring"
+        backup_save(job)
+        for entry in job["restore_entries"]:
+            local=host_to_local(entry["source"])
+            assert_no_nested_mounts(local)
+            local.rename(local.parent/entry["original"])
+            (local.parent/entry["stage"]/local.name).rename(local)
+        job["phase"]="validating"
+        backup_save(job)
+        restore_runtime(job)
+        job.update(status="completed",phase="completed",runtime=[])
+    except Exception as exc:
+        try:
+            rollback_restore_job(job)
+            job.update(status="failed",phase="rolled_back",runtime=[],error=str(exc))
+        except Exception as recovery:
+            job.update(status="recovery_required",phase="recovery_required",error=str(exc),recovery_errors=[str(recovery)])
+    finally:
+        backup_save(job)
+        if lock:
+            lock.close()
+
+
+def start_restore(payload):
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Another operation is active or requires recovery",409)
+        if payload.get("confirmed") is not True:
+            raise AppError("Restore requires explicit confirmation",400)
+        version,folder,info,items=restore_plan(payload)
+        job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
+        backup_save(job)
+        threading.Thread(target=restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
+        return job
+
+
 def recover_backups():
     for job in backup_records():
         if job.get("status") in {"queued","running","recovery_required"}:
+            if job.get("type") == "restore":
+                # Never auto-start a potentially half-restored workload on restart.
+                job.update(status="recovery_required",phase="interrupted",error="Interrupted restore: preserve original directories and recover manually")
+                backup_save(job)
+                continue
             errors = backup_recover_runtime(job)
             job.update(status="recovery_required" if errors else "failed",phase="interrupted",recovery_errors=errors)
             if not errors:
@@ -3976,6 +4175,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError("Use the new status-specific history deletion controls", 409)
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/plan":
+                version,folder,info,items=restore_plan(payload)
+                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running"))})
+            elif path == "/api/restores/start":
+                self._json(202,start_restore(payload))
             elif path == "/api/backups/start":
                 self._json(202, start_backup(payload))
             elif path == "/api/image/check":
