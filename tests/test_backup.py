@@ -309,3 +309,15 @@ class BackupTests(unittest.TestCase):
         with self.assertRaises(m.AppError):
             m.permanent_replacement_cleanup({"replacement_old":{"id":"old","saved_name":"saved"}},client)
         client.remove_container.assert_not_called()
+
+    def test_recovered_template_updates_paths_and_removes_stale_ports(self):
+        xml='<Container><Name>old</Name><Config Type="Port" Target="80" Mode="tcp">80</Config><Config Type="Path" Target="/data">/old</Config><WebUI>http://old</WebUI></Container>'
+        info={"Config":{"Env":["TOKEN=secret"]},"HostConfig":{"NetworkMode":"bridge","PortBindings":{"8080/tcp":[{"HostPort":"7177"}]}},"Mounts":[{"Type":"bind","Source":"/mnt/user/appdata/new","Destination":"/data","RW":True}]}
+        root=m.ET.fromstring(m.recovered_unraid_xml(xml,info,{"image":"demo:latest"},"new"))
+        self.assertEqual(root.findtext("Name"),"new")
+        self.assertEqual([(x.get("Target"),x.text) for x in root.findall("Config") if x.get("Type")=="Port"],[("8080","7177")])
+        self.assertEqual(root.find("Config[@Type='Path']").text,"/mnt/user/appdata/new")
+        self.assertEqual(root.find("Config[@Type='Variable']").get("Mask"),"true")
+    def test_recovered_template_rejects_opaque_arguments(self):
+        with self.assertRaises(m.AppError):
+            m.recovered_unraid_xml("<Container><ExtraParams>--custom</ExtraParams></Container>",{},{"image":"demo:latest"},"new")

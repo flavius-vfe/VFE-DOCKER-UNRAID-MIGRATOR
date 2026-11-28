@@ -148,3 +148,7 @@ Replace container restores archived image/configuration into the original name w
 ### Permanent replacement preview
 
 Delete and replace requires REPLACE CONTAINER and DELETE PREVIOUS CONTAINER confirmations. The original container and data remain intact until the replacement is created stopped; then the journal is committed before cleanup. The old container is removed without deleting Docker volumes and approved previous bind-directory contents are removed using existing ownership checks. A cleanup exception never triggers rollback after deletion begins. The replacement is not runtime-health-tested; use preservation for important workloads. Existing XML is retained. Live testing required.
+
+### Recovered Unraid template preview
+
+Alternate and replacement restores regenerate archived XML with the recovered name, mount paths, selected port bindings and environment variables. Stale WebUI URLs, template update URLs and legacy mapping sections are cleared. Opaque custom arguments, complex port bindings or missing archived XML require manual review. New templates are installed only if the target is unused; existing templates are retained and a private candidate is written under agent /data/backup-jobs. Operation history reports the result. The XML repository remains the original tag (not an immutable guarantee); inspect the recovered configuration before using Unraid Edit/Apply. Not all Docker runtime options are expressible by the regenerated template. No autostart configuration is changed.

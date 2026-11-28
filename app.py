@@ -4642,7 +4642,10 @@ def rollback_restore_job(job):
             raise AppError("Original restore storage is missing",409)
     if job.get("new_template"):
         target=destination_template_path(job["container_name"])
-        if str(target)==job["new_template"] and target.exists(): target.unlink()
+        if str(target)==job["new_template"] and target.exists():
+            if job.get("new_template_sha256") and backup_digest(target)!=job["new_template_sha256"]:
+                raise AppError("Recovered template changed; refusing rollback deletion",409)
+            target.unlink()
     if job.get("replacement_old"):
         old=job["replacement_old"]
         current=client.inspect_container(old["id"])
@@ -4718,6 +4721,83 @@ def permanent_replacement_cleanup(job,client):
     job["old_removed"]=True
     backup_save(job)
     return purge_restore_originals(job,client)
+
+
+def recovered_unraid_xml(xml_text,info,manifest,name):
+    """Regenerate explicit mappings; never carry stale opaque Docker CLI arguments."""
+    root=ET.fromstring(xml_text)
+    if root.tag!="Container":
+        raise AppError("Invalid archived Unraid template",409)
+    host=info.get("HostConfig") or {}
+    for tag in ("ExtraParams","PostArgs","Requires"):
+        if (root.findtext(tag) or "").strip():
+            raise AppError("Template contains custom arguments or requirements; manual review required",409)
+    image=manifest.get("image")
+    if not isinstance(image,str) or not image:
+        raise AppError("Missing original repository reference",409)
+    for tag,value in {"Name":name,"Repository":image,"Network":host.get("NetworkMode") or "bridge","MyIP":"","WebUI":"","TemplateURL":"","Privileged":str(bool(host.get("Privileged"))).lower()}.items():
+        node=root.find(tag)
+        if node is None:
+            node=ET.SubElement(root,tag)
+        node.text=value
+    # Remove legacy mapping blocks as well as modern Config entries.
+    for node in list(root):
+        if node.tag in {"Networking","Data","Environment"} or (node.tag=="Config" and node.get("Type") in {"Path","Port","Variable"}):
+            root.remove(node)
+    def config(kind,target,value,mode,mask="false"):
+        node=ET.SubElement(root,"Config",{"Name":target,"Target":target,"Default":"" if mask=="true" else value,"Mode":mode,"Description":"Recovered configuration","Type":kind,"Display":"always","Required":"false","Mask":mask})
+        node.text=value
+    for mount in info.get("Mounts",[]):
+        if mount.get("Type") not in {"bind","volume"}:
+            raise AppError("Unsupported template mount; manual review required",409)
+        dep=backup_runtime_dependency(mount)
+        value=mount.get("Name") if mount.get("Type")=="volume" else mount["Source"]
+        mode=dep["restore_mode"] if dep else (mount.get("Mode") or ("rw" if mount.get("RW",True) else "ro"))
+        config("Path",mount["Destination"],value,mode)
+    for key,bindings in (host.get("PortBindings") or {}).items():
+        target,protocol=key.split("/",1)
+        if len(bindings or [])!=1 or bindings[0].get("HostIp","") not in {"","0.0.0.0"}:
+            raise AppError("Complex port binding requires manual template review",409)
+        config("Port",target,str(bindings[0]["HostPort"]),protocol)
+    for variable in (info.get("Config") or {}).get("Env") or []:
+        key,sep,value=variable.partition("=")
+        if not sep or not key:
+            raise AppError("Unsupported environment entry",409)
+        config("Variable",key,value,"","true")
+    return minidom.parseString(ET.tostring(root,encoding="utf-8")).toprettyxml(indent="  ")
+
+
+def install_recovered_template(job,folder,info,manifest,name):
+    archive=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
+    if not archive.is_file():
+        return "Archived XML unavailable; manual template creation required"
+    try:
+        xml=recovered_unraid_xml(archive.read_text(),info,manifest,name)
+    except (AppError,ET.ParseError) as exc:
+        return "Template not generated: "+str(exc)
+    target=destination_template_path(name)
+    # Do not replace an existing Unraid template automatically. Keep a private
+    # candidate for review instead; it may contain environment secrets.
+    if target.exists():
+        private=backup_root()/("template-"+job["id"]+".xml")
+        fd=os.open(private,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,"w",encoding="utf-8") as stream:
+            stream.write(xml)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return "Existing XML retained; regenerated candidate stored at "+str(private)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    digest=hashlib.sha256(xml.encode()).hexdigest()
+    job["new_template"]=str(target)
+    job["new_template_sha256"]=digest
+    backup_save(job)
+    # Exclusive creation prevents overwriting a template created concurrently.
+    fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"w",encoding="utf-8") as stream:
+        stream.write(xml)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return "Recovered Unraid template installed: "+target.name
 
 
 def restore_worker(job,payload):
@@ -4854,10 +4934,13 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
+        if recreate and (alternate or replace_id):
+            backup_progress(job,"template","Regenerating Unraid template")
+            job["template_note"]=install_recovered_template(job,folder,info,manifest,target_name)
         if replace_id:
-            job["recovery_note"]="Replacement created stopped. Original container preserved as "+job["replacement_old"]["saved_name"]+" with restart disabled; do not start it against restored storage. Original appdata retained separately. Existing XML retained. Fence original source and disable Unraid autostart before startup."
+            job["recovery_note"]="Replacement created stopped. Original container preserved as "+job["replacement_old"]["saved_name"]+" with restart disabled; do not start it against restored storage. Original appdata retained separately. Review template status. Fence original source and disable Unraid autostart before startup."
         if alternate:
-            job["recovery_note"]="Alternate container created stopped with selected port mappings (if any). Original container and data unchanged. Verify host port availability and dependencies before startup. No Unraid XML generated."
+            job["recovery_note"]="Alternate container created stopped with selected port mappings (if any). Original container and data unchanged. Verify host port availability and dependencies before startup. Review template status."
         job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
         job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
         if replace_id and payload.get("permanent_replace") is True:
@@ -4866,7 +4949,7 @@ def restore_worker(job,payload):
             errors=permanent_replacement_cleanup(job,client)
             job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"] and not e.get("deleted")]
             job["deleted_original_paths"]=[e["source"] for e in job["restore_entries"] if e.get("deleted")]
-            job["recovery_note"]="Previous container removed. Replacement remains stopped; verify configuration and fence original source before startup. Existing Unraid XML retained."
+            job["recovery_note"]="Previous container removed. Replacement remains stopped; verify configuration and fence original source before startup. Review template status."
             job.update(status="completed",phase="completed",detail="Permanent replacement completed" if not errors else "Replacement completed; original data cleanup incomplete",cleanup_errors=errors)
         elif cross_server and payload.get("existing_storage_policy")=="delete":
             job.update(status="running",phase="cleanup",detail="Restore committed; deleting approved original directories",restore_committed=True)
