@@ -1125,6 +1125,8 @@ async function restoreBackupVersion(id,alternate=false,replace=false,permanent=f
       plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
       if(!confirm("Create stopped container "+plan.container+"? Network: "+(plan.network_name||"archived")+" · IPv4: "+(plan.static_ipv4||"automatic")+" . New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
     }
+    if(!await reviewRestoreComparison(plan))return;
+    payload.comparison_digest=plan.comparison_digest;
     if(!confirmRestoreDestination(plan,v,permanent?"Delete and replace":replace?"Replace container":alternate?"Restore as new":"Restore"))return;
     payload.destination_server_id=plan.destination.server_id;
     if(plan.replace_id){
@@ -1191,6 +1193,8 @@ async function restoreBackupGroup(id){
   const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
   try{
     const plan=await api("/api/restores/group-plan",{method:"POST",body:JSON.stringify(payload)});
+    if(!await reviewRestoreComparison(plan))return;
+    payload.comparison_digest=plan.comparison_digest;
     if(!confirmRestoreDestination(plan,v,"Restore group"))return;
     payload.destination_server_id=plan.destination.server_id;
     if(!confirm("Recreate the complete group, stopped, in this order?\n"+plan.containers.join(" → ")+"\nAll names and storage must be unused. Disable Unraid autostart and fence the original group before starting manually."))return;
@@ -1247,11 +1251,12 @@ function configureAlternateRestore(plan){
       const input=document.createElement("input");input.type=type;input.value=value;row.append(input);form.append(row);return input;
     };
     for(const [source,target] of Object.entries(plan.storage_map||{})){
-      const input=add("Destination for "+source,target,"text");input.required=true;storage.push([source,input]);
+      const input=add("Original storage: "+source+" — new destination",target,"text");input.required=true;storage.push([source,input]);
     }
     const note=document.createElement("p");note.textContent="Optional host ports (all IPv4 interfaces). Leave blank to disable publication. Docker reservations are checked; other host services may still occupy a port.";form.append(note);
     for(const key of (plan.network_selected&&plan.network_driver!=="bridge"?[]:plan.port_options||[])){
-      const input=add("Host port for "+key,"","number");input.min="1";input.max="65535";input.step="1";ports.push([key,input]);
+      const original=plan.comparison?.[0]?.original?.Ports?.[key]||[];
+      const input=add("Host port for "+key+" (original: "+(original.map(x=>x.HostPort).join(", ")||"not published")+")","","number");input.min="1";input.max="65535";input.step="1";ports.push([key,input]);
     }
     const submit=document.createElement("button");submit.type="submit";submit.className="primary";submit.textContent="Validate configuration";form.append(submit);
     const cancel=document.createElement("button");cancel.type="button";cancel.className="secondary";cancel.textContent="Cancel";form.append(cancel);
@@ -1300,4 +1305,34 @@ async function openRestoreOptions(id){
     add("Cancel","Leave destination unchanged.",()=>{});
     d.addEventListener("cancel",e=>{e.preventDefault();finish();});document.body.append(d);d.showModal();
   }catch(e){flash(e.message,"bad");}
+}
+
+function reviewRestoreComparison(plan){
+  return new Promise(resolve=>{
+    if(!plan.comparison_digest||!Array.isArray(plan.comparison)||!plan.comparison.length){resolve(false);return;}
+    const d=document.createElement("dialog");d.className="restore-storage-dialog restore-comparison-dialog";
+    const heading=document.createElement("h3");heading.textContent="Review restore configuration";d.append(heading);
+    const note=document.createElement("p");note.textContent="Destination: "+plan.destination.server_name+". Values below are visible, including environment secrets. Review carefully. Cancel to change settings through Restore.";d.append(note);
+    const display=v=>v==null?"Not set":typeof v==="string"?v:JSON.stringify(v,null,2);
+    for(const member of plan.comparison){
+      const h=document.createElement("h4");h.textContent=member.name+" · "+member.origin+" → "+plan.destination.server_name;d.append(h);
+      const table=document.createElement("table");table.className="restore-comparison-table";
+      const head=document.createElement("tr");
+      for(const title of ["Setting","Original backup",...(member.current?["Current destination"]:[]),"Proposed restore"]){const th=document.createElement("th");th.textContent=title;head.append(th);}table.append(head);
+      for(const key of Object.keys(member.original)){
+        const row=document.createElement("tr");const label=document.createElement("th");label.textContent=key;row.append(label);
+        for(const value of [member.original[key],...(member.current?[member.current[key]]:[]),member.proposed[key]]){
+          const td=document.createElement("td");const pre=document.createElement("pre");pre.textContent=display(value);td.append(pre);row.append(td);
+        }
+        if(JSON.stringify(member.original[key])!==JSON.stringify(member.proposed[key]))row.className="restore-comparison-changed";
+        table.append(row);
+      }
+      const wrapper=document.createElement("div");wrapper.className="restore-comparison-scroll";wrapper.append(table);d.append(wrapper);
+      const storage=document.createElement("p");storage.textContent="Storage: "+member.storage.map(x=>x.path+" ("+(x.exists?"exists":"new")+")").join("; ");d.append(storage);
+    }
+    const finish=value=>{d.close();d.remove();resolve(value);};
+    const approve=document.createElement("button");approve.className="primary";approve.textContent="Approve reviewed configuration";approve.onclick=()=>finish(true);
+    const cancel=document.createElement("button");cancel.className="secondary";cancel.textContent="Cancel / change settings";cancel.onclick=()=>finish(false);
+    d.append(approve,cancel);d.addEventListener("cancel",e=>{e.preventDefault();finish(false);});document.body.append(d);d.showModal();
+  });
 }

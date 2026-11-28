@@ -176,3 +176,7 @@ Standalone missing-container and alternate-name restores can map 2–8 archived 
 ### Configuration fidelity correction
 
 For backups whose image reference is an image ID, use the verified archived XML repository when available. Use that tag for container creation only if it resolves locally to the exact archived image ID; otherwise retain ID-based creation. Verify the resulting image and expected mounts. An exact Docker socket mapping present in archived XML but missing in Docker inspect can be explicitly opted into for new containers; it grants host-level control. Ports remain opt-in for remapped/alternate recovery. Regenerated XML variables are visible as requested; protect access to templates because secrets are not masked. Existing recovered containers are not modified automatically.
+
+### Restore configuration comparison
+
+Every supported restore method now displays archived and proposed configuration side by side, with a current destination column when applicable. Group restores show each member. Existing name/network/storage/port configuration steps remain the editing workflow; the final comparison is read-only. Environment values are visible and the preview is not persisted in operation logs. Approval includes a deterministic configuration digest, rechecked at start, worker preflight and after staging. Changes require a fresh review. This is a configuration preview, not a full Docker runtime equivalence guarantee; arbitrary environment editing, repository editing and full post-restore comparison remain future work.

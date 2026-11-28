@@ -404,3 +404,18 @@ class BackupTests(unittest.TestCase):
             manifest={"container_name":"demo","image":"sha256:"+"a"*64}
             self.assertEqual(m.backup_restore_repository(manifest,folder),"example/demo:latest")
             self.assertTrue(m.archived_socket_option({"Mounts":[]},manifest,folder))
+
+    def test_restore_comparison_requires_exact_review(self):
+        view=[{"original":{"Name":"old"},"proposed":{"Name":"new"}}]
+        digest=m.restore_comparison_digest(view)
+        m.require_restore_comparison({"comparison_digest":digest},view)
+        with self.assertRaises(m.AppError):
+            m.require_restore_comparison({},view)
+        with self.assertRaises(m.AppError):
+            m.require_restore_comparison({"comparison_digest":digest},[{"original":{"Name":"old"},"proposed":{"Name":"changed"}}])
+    def test_restore_comparison_environment_visible_and_mounts(self):
+        info={"Name":"/demo","Config":{"Env":["TZ=Europe/Bucharest"]},"HostConfig":{"PortBindings":{"80/tcp":[{"HostPort":"8080"}]}},"Mounts":[{"Source":"/data","Destination":"/config","Type":"bind","RW":True}]}
+        view=m.restore_configuration_view(info)
+        self.assertEqual(view["Environment"],["TZ=Europe/Bucharest"])
+        self.assertEqual(view["Mounts"][0]["target"],"/config")
+        self.assertEqual(view["Ports"]["80/tcp"][0]["HostPort"],"8080")

@@ -5042,6 +5042,7 @@ def restore_worker(job,payload):
         backup_progress(job,"preflight","Validating backup and destination")
         confirm_backup_restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
+        require_restore_comparison(payload,restore_comparison(version,folder,info,items))
         require_restore_storage_approval(payload,info,items)
         recreate=info.get("_restore_recreate",False)
         cross_server=info.get("_restore_cross_server",False)
@@ -5085,7 +5086,8 @@ def restore_worker(job,payload):
             if item.get("archive_root",local.name)!=local.name:
                 (stage/item["archive_root"]).rename(stage/local.name)
         # Re-run preflight after extraction, before any live storage mutation.
-        _,_,fresh_info,fresh_items=restore_plan(payload)
+        fresh_version,fresh_folder,fresh_info,fresh_items=restore_plan(payload)
+        require_restore_comparison(payload,restore_comparison(fresh_version,fresh_folder,fresh_info,fresh_items))
         require_restore_storage_approval(payload,fresh_info,fresh_items)
         if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or fresh_info.get("_restore_create_network")!=info.get("_restore_create_network") or fresh_info.get("_restore_networks")!=info.get("_restore_networks") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
@@ -5405,6 +5407,7 @@ def group_restore_worker(job,payload):
         backup_progress(job,"preflight","Verifying complete group")
         confirm_backup_restore_destination(payload)
         members=plan_group_restore(payload)
+        require_restore_comparison(payload,group_restore_comparison(members))
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
         client=DockerClient()
@@ -5427,6 +5430,7 @@ def group_restore_worker(job,payload):
                     archive=safe_backup_child(archive,part)
                 extract_restore_archive(archive,stage,local.name)
         fresh=plan_group_restore(payload)
+        require_restore_comparison(payload,group_restore_comparison(fresh))
         if [(m,info,items) for m,_,info,items in fresh]!=[(m,info,items) for m,_,info,items in members]:
             raise AppError("Group destination changed during staging",409)
         for entry in staged:
@@ -5488,12 +5492,81 @@ def start_group_restore(payload):
             raise AppError("Group recovery requires explicit confirmation",400)
         destination=confirm_backup_restore_destination(payload)
         members=plan_group_restore(payload)
+        require_restore_comparison(payload,group_restore_comparison(members))
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
         job={**destination,"backup_origin_server_name":members[0][0]["server_name"],"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"container_names":[m["container_name"] for m,_,_,_ in members]}
         backup_save(job)
         threading.Thread(target=group_restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
+
+
+def restore_configuration_view(info,name=None,repository=None,planned=False):
+    config=info.get("Config") or {}
+    host=info.get("HostConfig") or {}
+    networks=(info.get("NetworkSettings") or {}).get("Networks") or {}
+    attachments=info.get("_restore_networks")
+    return {
+        "Name":name or str(info.get("Name") or "").lstrip("/"),
+        "Repository":repository or config.get("Image") or "",
+        "Exact image ID":info.get("Image") or "",
+        "Network mode":host.get("NetworkMode","bridge"),
+        "Network attachments":sorted(v["name"] for v in attachments.values()) if attachments else ([host.get("NetworkMode","bridge")] if info.get("_restore_network_id") else sorted(networks)),
+        "IPv4":info.get("_restore_ipv4") or ("Automatic" if info.get("_restore_network_id") else {k:((v.get("IPAMConfig") or {}).get("IPv4Address") or v.get("IPAddress") or "Automatic") for k,v in networks.items()}),
+        "Ports":host.get("PortBindings") or {},
+        "Mounts":sorted([{"source":m.get("Source"),"target":m.get("Destination"),"type":m.get("Type"),"mode":(backup_runtime_dependency(m) or {}).get("restore_mode") if planned and backup_runtime_dependency(m) else m.get("Mode") or ("rw" if m.get("RW",True) else "ro")} for m in info.get("Mounts",[])],key=lambda m:str(m["target"])),
+        "Environment":sorted(config.get("Env") or []),
+        "Privileged":bool(host.get("Privileged")),
+        "Restart policy":host.get("RestartPolicy") or {"Name":"no"},
+        "CPU shares":host.get("CpuShares",0),
+        "CPU limit (nano CPUs)":host.get("NanoCpus",0),
+        "Memory limit (bytes)":host.get("Memory",0),
+        "Entrypoint":config.get("Entrypoint"),
+        "Command":config.get("Cmd"),
+        "User":config.get("User"),
+        "Working directory":config.get("WorkingDir"),
+        "Capabilities added":host.get("CapAdd") or [],
+        "Capabilities dropped":host.get("CapDrop") or [],
+        "Security options":host.get("SecurityOpt") or [],
+    }
+
+
+def restore_comparison_member(manifest,folder,info,items,group=False):
+    archived=json.loads(safe_backup_child(folder,"container.json").read_text())
+    name=info.get("_restore_target_name",manifest["container_name"])
+    found=find_container_by_name(name)
+    current=DockerClient().inspect_container(found["Id"]) if found else None
+    proposed=restore_configuration_view(info,name,info.get("_restore_repository"),planned=True)
+    if info.get("_restore_recreate"):
+        if group or info.get("_restore_cross_server") or info.get("_restore_alternate") or info.get("_restore_replace_id") or info.get("_restore_network_id"):
+            proposed["Restart policy"]={"Name":"no","MaximumRetryCount":0}
+    elif info.get("_restore_cross_server"):
+        proposed["Restart policy"]={"Name":"no","MaximumRetryCount":0}
+    if group and manifest.get("network_provider"):
+        proposed["Network mode"]="container: recovered provider "+manifest["network_provider"]
+    return {"backup_id":manifest["backup_id"],"origin":manifest["server_name"],"name":name,
+            "original":restore_configuration_view(archived,repository=backup_restore_repository(manifest,folder)),
+            "current":restore_configuration_view(current) if current else None,
+            "current_id":current.get("Id") if current else None,"proposed":proposed,
+            "storage":[{"path":x["source"],"exists":x["existed"]} for x in items],
+            "notes":["Environment values are visible. Review in a private browser session.","Repository reference is for management; actual image must match the archived ID."]}
+
+
+def restore_comparison(version,folder,info,items):
+    return [restore_comparison_member(verify_backup_folder(folder),folder,info,items)]
+
+
+def group_restore_comparison(members):
+    return [restore_comparison_member(m,folder,info,items,group=True) for m,folder,info,items in members]
+
+
+def restore_comparison_digest(comparison):
+    return hashlib.sha256(json.dumps(comparison,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()).hexdigest()
+
+
+def require_restore_comparison(payload,comparison):
+    if payload.get("comparison_digest")!=restore_comparison_digest(comparison):
+        raise AppError("Restore configuration changed or was not reviewed; reopen the restore wizard",409)
 
 
 def start_restore(payload):
@@ -5504,6 +5577,7 @@ def start_restore(payload):
             raise AppError("Restore requires explicit confirmation",400)
         destination=confirm_backup_restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
+        require_restore_comparison(payload,restore_comparison(version,folder,info,items))
         require_restore_storage_approval(payload,info,items)
         if info.get("_restore_alternate") and payload.get("alternate_confirmed") is not True:
             raise AppError("Confirm alternate recovery",409)
@@ -5799,12 +5873,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"destination":public_server_info(),"existing":bool(existing),"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
             elif path == "/api/restores/group-plan":
                 members=plan_group_restore(payload)
-                self._json(200,{"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
+                comparison=group_restore_comparison(members)
+                self._json(200,{"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
             elif path == "/api/restores/group-start":
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"repository":info.get("_restore_repository",""),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                comparison=restore_comparison(version,folder,info,items)
+                self._json(200,{"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"repository":info.get("_restore_repository",""),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":
