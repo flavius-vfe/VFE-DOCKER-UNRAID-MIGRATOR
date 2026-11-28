@@ -206,3 +206,7 @@ The Restore Manager can check a selected backup against a paired server's backup
 ### Existing backup transfer (remote restore stage 2)
 
 A missing remote copy can be transferred from the Restore Manager after trusted LAN approval. The original verified archive remains unchanged, and its origin, backup ID, group ID and timestamp are preserved. The receiver uses the existing rsync staging and checksum publication protocol with an explicit existing-copy reservation. Only verified single-member groups with group metadata are supported; multi-container dependency groups are rejected. Destination conflicts are not overwritten. Live progress and operation history are available. This is archive copying only, not remote container recreation. HTTP/rsync transfer is not encrypted. Update both agents.
+
+### Centralized destination planning (stage 3)
+
+After remote discovery verifies a matching backup, choose Configure remote restoration and explicitly approve trusted LAN configuration review. The same inline manager uses the destination agent's actual network, container, storage and port inventory and existing restore planning functions. Remote backup identity is rechecked for each request; the receiver selects the archive path. Environment values are unmasked and may cross the LAN in unencrypted HTTP. Only options and read-only plan routes are enabled. Remote validation does not reserve resources, grant approvals, or execute a restore. Complete and revalidate restoration in the destination WebUI. Update both agents.

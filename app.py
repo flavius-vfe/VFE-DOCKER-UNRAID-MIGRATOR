@@ -3706,6 +3706,34 @@ def remote_restore_discovery(payload):
     return result
 
 
+def restore_options_response(payload):
+    matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+    if len(matches)!=1:
+        raise AppError("Backup version not found",404)
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    manifest=verify_backup_folder(folder)
+    info=json.loads(safe_backup_child(folder,"container.json").read_text())
+    existing=find_container_by_name(v["container_name"])
+    group_count=sum(x["group_id"]==v["group_id"] and x["server_id"]==v["server_id"] for x in backup_catalog(payload["root"]))
+    host=info.get("HostConfig") or {}
+    mode=host.get("NetworkMode","bridge")
+    dependent=mode.startswith("container:") or bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
+    return {"destination":public_server_info(),"existing":bool(existing),"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent}
+
+
+def restore_group_plan_response(payload):
+    members=plan_group_restore(payload)
+    comparison=group_restore_comparison(members)
+    return {"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))}
+
+
+def restore_plan_response(payload):
+    version,folder,info,items=restore_plan(payload)
+    comparison=restore_comparison(version,folder,info,items)
+    return {"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"repository":info.get("_restore_repository",""),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))}
+
+
 def check_remote_restore_destination(payload):
     peer_id=payload.get("destination_server_id")
     if not isinstance(peer_id,str) or peer_id==load_state()["server_id"]:
@@ -3721,6 +3749,57 @@ def check_remote_restore_destination(payload):
     result=signed_peer_json(peer_id,"/peer/restore/discovery","POST",{"root":payload.get("remote_root"),"id":v["id"],"origin_id":v["server_id"],"manifest_digest":digest},timeout=TRANSFER_TIMEOUT)
     if result.get("destination",{}).get("server_id")!=peer_id:
         raise AppError("Remote destination identity mismatch",409)
+    return result
+
+
+def remote_restore_plan_request(payload):
+    if payload.get("remote_confirmed") is not True:
+        raise AppError("Confirm trusted LAN configuration review; environment values may be transmitted",400)
+    if payload.get("route") not in {"options","plan","group-plan"}:
+        raise AppError("Remote restoration execution is not enabled",400)
+    peer_id=payload.get("destination_server_id")
+    if not isinstance(peer_id,str) or peer_id==load_state()["server_id"]:
+        raise AppError("Select a paired remote destination",400)
+    get_peer(peer_id)
+    matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+    if len(matches)!=1:
+        raise AppError("Local backup version not found",404)
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    verify_backup_folder(folder)
+    spec={"root":payload.get("remote_root"),"id":v["id"],"origin_id":v["server_id"],"manifest_digest":backup_digest(folder/"manifest.json"),"destination_server_id":peer_id,"route":payload["route"],"configuration":payload.get("configuration",{})}
+    result=signed_peer_json(peer_id,"/peer/restore/plan-preview","POST",spec,timeout=TRANSFER_TIMEOUT)
+    if result.get("destination",{}).get("server_id")!=peer_id:
+        raise AppError("Remote destination identity mismatch",409)
+    return result
+
+
+def remote_restore_plan_preview(payload):
+    if payload.get("destination_server_id")!=load_state()["server_id"]:
+        raise AppError("Wrong restore destination",409)
+    handlers={"options":restore_options_response,"plan":restore_plan_response,"group-plan":restore_group_plan_response}
+    route=payload.get("route")
+    if not isinstance(route,str) or route not in handlers:
+        raise AppError("Remote restoration execution is not enabled",400)
+    root=payload.get("root")
+    if not isinstance(root,str) or not root.startswith("/mnt/"):
+        raise AppError("Select a backup folder under /mnt",400)
+    versions=backup_catalog(root)
+    matches=[v for v in versions if v["id"]==payload.get("id") and v["server_id"]==payload.get("origin_id")]
+    if len(matches)!=1:
+        raise AppError("Remote backup missing or ambiguous",409)
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    verify_backup_folder(folder)
+    if backup_digest(folder/"manifest.json")!=payload.get("manifest_digest"):
+        raise AppError("Remote backup manifest differs",409)
+    config=payload.get("configuration",{})
+    if not isinstance(config,dict):
+        raise AppError("Invalid remote configuration",400)
+    # Destination chooses the archive path; caller cannot substitute a different backup.
+    config={**config,"root":root,"id":v["id"],"path":v["path"]}
+    result=handlers[route](config)
+    result["preview_only"]=True
     return result
 
 
@@ -6178,34 +6257,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/remote-plan-preview":
+                self._json(200,remote_restore_plan_request(payload))
             elif path == "/api/restores/remote-copy":
                 self._json(200,start_existing_copy(payload))
             elif path == "/api/restores/remote-discovery":
                 self._json(200,check_remote_restore_destination(payload))
             elif path == "/api/restores/options":
-                matches=[v for v in backup_catalog(str(payload.get("root") or "")) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
-                if len(matches)!=1:
-                    raise AppError("Backup version not found",404)
-                v=matches[0]
-                folder=host_to_local(v["path"])
-                manifest=verify_backup_folder(folder)
-                info=json.loads(safe_backup_child(folder,"container.json").read_text())
-                existing=find_container_by_name(v["container_name"])
-                group_count=sum(x["group_id"]==v["group_id"] and x["server_id"]==v["server_id"] for x in backup_catalog(payload["root"]))
-                host=info.get("HostConfig") or {}
-                mode=host.get("NetworkMode","bridge")
-                dependent=mode.startswith("container:") or bool(((info.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project"))
-                self._json(200,{"destination":public_server_info(),"existing":bool(existing),"template_socket":archived_socket_option(info,manifest,folder),"group_count":group_count,"source_network":mode,"source_networks":sorted(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys()),"network_selectable":not dependent and mode!="host" and len((info.get("NetworkSettings") or {}).get("Networks") or {})<=1,"networks":restore_network_options(DockerClient()),"dependent":dependent})
+                self._json(200,restore_options_response(payload))
             elif path == "/api/restores/group-plan":
-                members=plan_group_restore(payload)
-                comparison=group_restore_comparison(members)
-                self._json(200,{"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
+                self._json(200,restore_group_plan_response(payload))
             elif path == "/api/restores/group-start":
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
-                version,folder,info,items=restore_plan(payload)
-                comparison=restore_comparison(version,folder,info,items)
-                self._json(200,{"comparison":comparison,"comparison_digest":restore_comparison_digest(comparison),"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"repository":info.get("_restore_repository",""),"network_selected":bool(info.get("_restore_network_id")),"network_attachments":info.get("_restore_networks",{}),"network_name":(info.get("HostConfig") or {}).get("NetworkMode"),"static_ipv4":info.get("_restore_ipv4",""),"network_driver":info.get("_restore_network_driver",""),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,restore_plan_response(payload))
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":
@@ -6271,6 +6336,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
         job_id = str(payload.get("job_id") or "")
         peer_id = self.headers.get("X-Migrator-Peer", "")
+        if path == "/peer/restore/plan-preview":
+            self._json(200,remote_restore_plan_preview(payload))
+            return
         if path == "/peer/restore/discovery":
             self._json(200,remote_restore_discovery(payload))
             return

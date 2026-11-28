@@ -495,3 +495,13 @@ class BackupTests(unittest.TestCase):
             m.existing_copy_spec(spec)
         spec["stamp"]="2026-11-28_12-00-00_1234abcd"
         self.assertEqual(m.existing_copy_spec(spec),spec)
+
+    def test_remote_restore_preview_rejects_execution_and_wrong_destination(self):
+        with patch.object(m,"load_state",return_value={"server_id":"target"}):
+            for payload in ({"destination_server_id":"other","route":"plan"},{"destination_server_id":"target","route":"start"}):
+                with self.assertRaises(m.AppError):
+                    m.remote_restore_plan_preview(payload)
+
+    def test_remote_restore_preview_requires_explicit_consent(self):
+        with self.assertRaises(m.AppError):
+            m.remote_restore_plan_request({"route":"plan"})
