@@ -228,5 +228,15 @@ class ImageDiscoveryTests(unittest.TestCase):
         probe.assert_called_once_with("example/app:latest")
 
 
+class ImagePeerCompatibilityTests(unittest.TestCase):
+    def test_old_source_endpoint_falls_back_to_signed_inventory(self):
+        image_id = "sha256:" + "c" * 64
+        payload = {"source_server_id":"old", "destination_server_id":"local", "container_id":"demo"}
+        with patch.object(m, "load_state", return_value={"server_id":"local"}), patch.object(m, "signed_peer_json", side_effect=m.PeerError("Peer endpoint not found", 404)), patch.object(m, "get_peer", return_value={"server_name":"Tower4"}), patch.object(m, "get_server_analysis", return_value={"container":{"image":"example/app:latest","image_id":image_id}}), patch.object(m, "get_server_images", return_value={"images":[{"image_id":image_id,"size":42}]}), patch.object(m, "image_availability", return_value={}):
+            result = m.check_images_on_servers(payload)
+        self.assertEqual(result["transfer"]["status"], "local")
+        self.assertIn("Tower4", result["errors"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

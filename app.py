@@ -1285,6 +1285,53 @@ def registry_image_status(reference):
     return {"status": status, "reference": reference}
 
 
+def check_images_on_servers(payload):
+    local_id = load_state()["server_id"]
+    source_id = str(payload.get("source_server_id") or "")
+    destination_id = str(payload.get("destination_server_id") or "")
+    errors = []
+    try:
+        source = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
+    except (AppError, OSError) as exc:
+        name = get_peer(source_id).get("server_name", source_id) if source_id != local_id else "local server"
+        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        # Existing signed analysis and image inventory endpoints can verify older peers.
+        try:
+            analysis = get_server_analysis(source_id, str(payload["container_id"]))
+            container = analysis["container"]
+            image_id = container.get("image_id", "")
+            inventory = get_server_images(source_id)["images"]
+            match = next((x for x in inventory if image_id and x.get("image_id") == image_id), None)
+            source = {"status": "local" if match else "missing", "reference": container.get("image", ""), "image_id": image_id, "size": match.get("size") if match else None}
+        except (AppError, OSError, KeyError) as fallback:
+            source = {"status": "unreachable", "reference": str(payload.get("source_image") or ""), "image_id": ""}
+            errors.append(f"Source inventory check failed: {fallback}")
+    request = {**payload, "source_image": source["reference"], "source_image_id": source["image_id"]}
+    try:
+        result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
+    except (AppError, OSError) as exc:
+        name = get_peer(destination_id).get("server_name", destination_id) if destination_id != local_id else "local server"
+        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        result = {mode: {"status": "unreachable"} for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing")}
+        try:
+            inventory = get_server_images(destination_id)["images"]
+            image_id = source["image_id"]
+            match = next((x for x in inventory if image_id and x.get("image_id") == image_id), None)
+            result["matching_destination"] = {"status": "local" if match else "missing", "reference": image_id}
+            for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing"):
+                try:
+                    ref = destination_image_reference({**request, "image_mode": mode})
+                    found = next((x for x in inventory if ref in (x.get("reference"), x.get("image_id"))), None)
+                    result[mode] = {"status": "local" if found else ("missing" if mode == "existing" else "unreachable"), "reference": ref}
+                except AppError:
+                    result[mode] = {"status": "invalid"}
+        except (AppError, OSError, KeyError) as fallback:
+            errors.append(f"Destination inventory check failed: {fallback}")
+    result["transfer"] = source
+    result["errors"] = errors
+    return result
+
+
 def source_image_status(payload):
     client = DockerClient()
     container = client.inspect_container(str(payload["container_id"]))
@@ -3502,14 +3549,7 @@ class Handler(BaseHTTPRequestHandler):
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
             elif path == "/api/image/check":
-                local_id = load_state()["server_id"]
-                source_id = str(payload.get("source_server_id") or "")
-                destination_id = str(payload.get("destination_server_id") or "")
-                source_status = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
-                request = {**payload, "source_image": source_status["reference"], "source_image_id": source_status["image_id"]}
-                result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
-                result["transfer"] = source_status
-                self._json(200, result)
+                self._json(200, check_images_on_servers(payload))
             elif path == "/api/preflight":
                 destination_id = str(payload.get("destination_server_id") or "")
                 local_id = load_state()["server_id"]

@@ -106,7 +106,11 @@ function renderImageAvailability(mode, item) {
   el.textContent = (labels[item?.status] || "Not checked") + (item?.reference && mode !== "transfer" ? " · "+item.reference : "");
   el.className = "image-availability " + (["local","available"].includes(item?.status)?"good": ["missing","invalid"].includes(item?.status)?"bad":"muted");
   const radio = document.querySelector('input[name="imageMode"][value="'+mode+'"]');
-  if (radio) radio.disabled = ["missing","invalid","authentication","unreachable","checking","unknown"].includes(item?.status) && !["existing","pull_custom"].includes(mode);
+  if (radio) {
+    radio.disabled = ["missing","invalid","authentication","unreachable","checking","unknown"].includes(item?.status) && !["existing","pull_custom"].includes(mode);
+    const card = radio.closest(".image-mode-option");
+    if(card) card.dataset.availability = item?.status || "unknown";
+  }
 }
 async function loadDestinationImages(recommend = false) {
   const destination = $("destinationServer").value;
@@ -136,6 +140,8 @@ async function checkRegistryImages(recommend = false) {
   const modes=["transfer","pull_configured","pull_latest","pull_stable","pull_source","pull_custom","existing"];
   modes.forEach(mode=>renderImageAvailability(mode,{status:"checking"}));
   $("registryImageStatus").textContent="Checking source image, destination inventory and registry manifests…";
+  $("checkRegistryImages").disabled = true;
+  $("checkRegistryImages").textContent = "Checking images…";
   $("imageSourceServer").textContent="Source container — "+(serverById($("sourceServer").value)?.server_name || "");
   $("imageSourceReference").textContent=container.image || "";
   $("imageSourceDetail").textContent="Checking installed source image…";
@@ -156,11 +162,14 @@ async function checkRegistryImages(recommend = false) {
         renderImageAvailability("existing",imageCheckResults.existing);
       }
     }
-    $("registryImageStatus").textContent="Checks completed. Registry manifests do not guarantee pull permissions or platform compatibility.";
+    $("registryImageStatus").textContent=(result.errors?.length ? result.errors.join(" · ") + " · " : "") + "Checks completed. Registry manifests do not guarantee pull permissions or platform compatibility.";
   }catch(error){
     if(seq!==imageCheckSequence)return;
     modes.forEach(mode=>renderImageAvailability(mode,{status:"unknown"}));
+    $("imageSourceDetail").textContent="Source verification could not complete";
     $("registryImageStatus").textContent="Image checks failed: "+error.message;
+  } finally {
+    if(seq===imageCheckSequence){ $("checkRegistryImages").disabled=false; $("checkRegistryImages").textContent="Check images"; }
   }
 }
 function formatBytes(value) {
