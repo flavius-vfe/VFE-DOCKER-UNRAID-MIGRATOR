@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.0.2 — Safety and stability (development)
+
+- Single-file GitHub installation via `templates/my-vfe-docker-unraid-migrator.xml`; prebuilt public GHCR image pulled automatically by Unraid.
  
 - Persistent peer-owned destination transactions; backup existing storage, container definitions, and XML before mutation.
 - Refuse automatic source restart unless destination cleanup is confirmed; disable Docker restart policy during cutover and recovery.

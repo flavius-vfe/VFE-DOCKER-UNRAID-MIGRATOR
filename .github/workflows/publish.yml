@@ -24,7 +24,8 @@ jobs:
             exit 1
           fi
           grep -Fx "ARG APP_VERSION=$version" Dockerfile
-          grep -F ":$version</Repository>" templates/vfe-docker-unraid-migrator.xml
+          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-migrator.xml
+          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-migrator.xml</TemplateURL>" templates/my-vfe-docker-unraid-migrator.xml
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build release image
         env:

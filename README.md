@@ -4,15 +4,16 @@
 
 Move a Docker container and its persistent data between two paired Unraid servers over a trusted LAN. Install the same agent on **both** servers.
 
-## Install using Unraid Docker Web UI (no terminal required)
+## Install from GitHub — one XML file, no terminal required
 
-The image must first be published by the GitHub Actions workflow. Once public, go to **Unraid → Docker → Add Container** (enable Advanced View only if your Unraid version requires it). Enter the settings from [INSTALL-UNRAID.md](INSTALL-UNRAID.md), and click **Apply**. The image will download from GHCR automatically.
+After the v0.0.2 release image is published publicly on GHCR:
 
-**Repository/image:** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2`
+1. Download [my-vfe-docker-unraid-migrator.xml](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml) from GitHub (or use the [template in this source tree](templates/my-vfe-docker-unraid-migrator.xml)).
+2. In the Unraid File Manager, upload the XML to `/boot/config/plugins/dockerMan/templates-user/` on each server. Keep its filename unchanged.
+3. Open **Docker → Add Container → Template**, select **vfe-docker-unraid-migrator** under User templates, enter a unique Web Password, verify the paths and click **Apply**.
+4. Unraid pulls `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2` automatically and starts the application. Open `http://YOUR-UNRAID-IP:8210`, configure the LAN IPs and pair the servers.
 
-**Web UI:** `http://YOUR-UNRAID-IP:8210`
-
-A ready-made Docker XML template is supplied in [`templates/vfe-docker-unraid-migrator.xml`](templates/vfe-docker-unraid-migrator.xml); refer to [INSTALL-UNRAID.md](INSTALL-UNRAID.md) for the supported template import and manual UI options. A GitHub source URL is not itself a Docker image.
+The XML contains all required mappings, variables and defaults. No Python files, Dockerfile, scripts, manual image build or additional downloads are required on Unraid. The prebuilt Docker image is downloaded automatically from GitHub Container Registry. See [INSTALL-UNRAID.md](INSTALL-UNRAID.md) for details.
 
 ## Capabilities
 

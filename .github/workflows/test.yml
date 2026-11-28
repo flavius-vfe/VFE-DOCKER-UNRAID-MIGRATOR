@@ -15,7 +15,7 @@ jobs:
         run: |
           python3 -m py_compile app.py
           node --check web/app.js
-          python3 -c "import xml.etree.ElementTree as ET; ET.parse('templates/vfe-docker-unraid-migrator.xml')"
+          python3 -c "from pathlib import Path; import xml.etree.ElementTree as ET; p=Path('templates/my-vfe-docker-unraid-migrator.xml'); root=ET.parse(p).getroot(); assert p.name == 'my-'+root.findtext('Name')+'.xml'; assert root.findtext('Repository').endswith(':0.0.2'); assert root.findtext('TemplateURL').endswith('/refs/tags/v0.0.2/'+str(p)); assert not next(x for x in root.findall('Config') if x.get('Target')=='APP_PASSWORD').text"
       - name: Build test image
         run: docker build -t vfe-migrator:ci .
       - name: Unit and local rsync integration tests
