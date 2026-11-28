@@ -362,3 +362,18 @@ class BackupTests(unittest.TestCase):
         info={"HostConfig":{"NetworkMode":"br0"},"_restore_network_id":"net","_restore_ipv4":"192.168.0.210"}
         result=m.recreate_payload(info,{"image_id":"sha256:"+"a"*64},"job")
         self.assertEqual(result["NetworkingConfig"]["EndpointsConfig"]["br0"]["IPAMConfig"]["IPv4Address"],"192.168.0.210")
+
+    def test_restore_bridge_creation_rejects_overlap_and_reserved_names(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_network.return_value=None
+        client.json_request.return_value=[{"Name":"existing","IPAM":{"Config":[{"Subnet":"172.29.50.0/24"}]}}]
+        with patch.object(m.Path,"read_text",return_value="Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"):
+            result=m.plan_restore_bridge_creation(client,{"name":"recovery","subnet":"172.29.51.0/24"})
+            self.assertEqual(result["Driver"],"bridge")
+            for spec in ({"name":"recovery","subnet":"172.29.50.0/24"},{"name":"bridge","subnet":"172.29.51.0/24"},{"name":"recovery","subnet":"8.8.8.0/24"}):
+                with self.assertRaises(m.AppError):
+                    m.plan_restore_bridge_creation(client,spec)
+        with patch.object(m.Path,"read_text",return_value="Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00331DAC 00000000 0001 0 0 0 00FFFFFF 0 0 0\n"):
+            with self.assertRaises(m.AppError):
+                m.plan_restore_bridge_creation(client,{"name":"recovery","subnet":"172.29.51.0/24"})

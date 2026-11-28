@@ -4284,6 +4284,42 @@ def restore_network_options(client):
     return [{"name":n["Name"],"driver":n["Driver"],"id":n["Id"],"ipv4_subnets":[str(subnet) for subnet,_ in restore_ipv4_pools(n)],"static_ipv4":n["Name"] not in {"bridge","host","none"} and bool(restore_ipv4_pools(n)) and n["Driver"] in {"bridge","macvlan","ipvlan"}} for n in client.json_request("GET","/networks") if n.get("Scope")=="local" and not n.get("Ingress") and n.get("Driver") in {"bridge","macvlan","ipvlan","null"} and n.get("Name") and n.get("Id")]
 
 
+def plan_restore_bridge_creation(client,spec):
+    if not isinstance(spec,dict) or set(spec)!={"name","subnet"}:
+        raise AppError("Provide a network name and IPv4 subnet",400)
+    name=spec["name"]
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}",name) or name in {"bridge","host","none","default"}:
+        raise AppError("Invalid custom bridge network name",400)
+    try:
+        subnet=ipaddress.IPv4Network(spec["subnet"],strict=True)
+    except (ValueError,TypeError):
+        raise AppError("Provide an IPv4 subnet in CIDR notation",400)
+    private=[ipaddress.IPv4Network(x) for x in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")]
+    if not any(subnet.subnet_of(x) for x in private) or not 24<=subnet.prefixlen<=28:
+        raise AppError("Use a private IPv4 subnet with prefix /24 through /28",409)
+    if client.inspect_network(name):
+        raise AppError("Network name already exists; select the existing network instead",409)
+    for network in client.json_request("GET","/networks"):
+        for existing,_ in restore_ipv4_pools(network):
+            if subnet.overlaps(existing):
+                raise AppError("Subnet overlaps Docker network "+str(network.get("Name")),409)
+    # /proc/net/route is the agent's namespace (host networking in the Unraid template).
+    # Include directly connected and routed networks, except default routes.
+    try:
+        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+            fields=line.split()
+            if len(fields)<8:
+                raise ValueError("invalid route entry")
+            dest=ipaddress.IPv4Address(bytes.fromhex(fields[1])[::-1])
+            mask=ipaddress.IPv4Address(bytes.fromhex(fields[7])[::-1])
+            route=ipaddress.IPv4Network((str(dest),str(mask)),strict=False)
+            if route.prefixlen and subnet.overlaps(route):
+                raise AppError("Subnet overlaps a route visible to the agent: "+str(route),409)
+    except (OSError,ValueError) as exc:
+        raise AppError("Unable to validate destination routes: "+str(exc),409)
+    return {"Name":name,"Driver":"bridge","IPAM":{"Driver":"default","Config":[{"Subnet":str(subnet)}]}}
+
+
 def apply_restore_network(info,payload,client):
     host=info.get("HostConfig") or {}
     original=host.get("NetworkMode","bridge")
@@ -4291,6 +4327,22 @@ def apply_restore_network(info,payload,client):
     if original.startswith("container:") or len(networks)>1:
         raise AppError("Dependency or multi-network recovery requires group support",409)
     selected=payload.get("restore_network")
+    creation=payload.get("restore_create_network")
+    if creation is not None:
+        if selected is not None or payload.get("restore_ipv4") or original=="host":
+            raise AppError("New bridge requires automatic addressing and no other network selection",409)
+        if payload.get("restore_create_network_confirmed") is not True:
+            raise AppError("Confirm creation of the destination bridge network",409)
+        config=plan_restore_bridge_creation(client,creation)
+        host["NetworkMode"]=config["Name"]
+        host["PortBindings"]={}
+        host["PublishAllPorts"]=False
+        info["HostConfig"]=host
+        info["NetworkSettings"]={"Networks":{}}
+        info["_restore_network_id"]="pending-create:"+config["Name"]
+        info["_restore_network_driver"]="bridge"
+        info["_restore_create_network"]=config
+        return
     if selected is None:
         if payload.get("restore_ipv4"):
             raise AppError("Static IPv4 requires a selected destination network",400)
@@ -4557,7 +4609,7 @@ def restore_plan(payload, group_provider=False):
             raise AppError("Cannot restore into an automatically removed container",409)
     if payload.get("restore_ipv4") and payload.get("restore_network") is None:
         raise AppError("Static IPv4 requires explicit destination network selection",400)
-    if payload.get("restore_network") is not None:
+    if payload.get("restore_network") is not None or payload.get("restore_create_network") is not None:
         if not recreate or replace or group_provider:
             raise AppError("Network selection is only supported for missing or alternate standalone containers",409)
         original_ports=set(((info.get("HostConfig") or {}).get("PortBindings") or {}).keys())|set(((info.get("Config") or {}).get("ExposedPorts") or {}).keys())
@@ -4957,8 +5009,23 @@ def restore_worker(job,payload):
         # Re-run preflight after extraction, before any live storage mutation.
         _,_,fresh_info,fresh_items=restore_plan(payload)
         require_restore_storage_approval(payload,fresh_info,fresh_items)
-        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_info.get("_restore_replace_id")!=replace_id or fresh_items!=items or fresh_info.get("_restore_network_id")!=info.get("_restore_network_id") or fresh_info.get("_restore_ipv4")!=info.get("_restore_ipv4") or fresh_info.get("_restore_create_network")!=info.get("_restore_create_network") or ((alternate or info.get("_restore_network_id")) and fresh_info["HostConfig"]["PortBindings"]!=info["HostConfig"]["PortBindings"]):
             raise AppError("Restore destination changed during preparation; retry preflight",409)
+        if info.get("_restore_create_network"):
+            backup_progress(job,"network","Creating approved destination bridge network")
+            config=plan_restore_bridge_creation(client,payload["restore_create_network"])
+            if config!=info["_restore_create_network"]:
+                raise AppError("Network creation plan changed",409)
+            config["Labels"]={"vfe.restore.job":job["id"]}
+            job["created_network_name"]=config["Name"]
+            backup_save(job)
+            created=client.create_network(config)
+            found=client.inspect_network(config["Name"])
+            if not found or found.get("Id")!=created.get("Id") or (found.get("Labels") or {}).get("vfe.restore.job")!=job["id"]:
+                raise AppError("Cannot verify created network ownership",409)
+            job["created_network_id"]=found["Id"]
+            info["_restore_network_id"]=found["Id"]
+            backup_save(job)
         backup_progress(job,"stopping","Preparing target container")
         if replace_id:
             old_name="vfe-restore-old-"+job["id"]
@@ -5011,11 +5078,12 @@ def restore_worker(job,payload):
                     local.rename(local.parent/entry["original"])
                 (local.parent/entry["stage"]/local.name).rename(local)
         if recreate:
-            if info.get("_restore_ipv4"):
+            if info.get("_restore_network_id"):
                 network=client.inspect_network(info["HostConfig"]["NetworkMode"])
                 if not network or network.get("Id")!=info["_restore_network_id"]:
                     raise AppError("Destination network changed before creation",409)
-                validate_restore_static_ipv4(client,network,info["_restore_ipv4"])
+                if info.get("_restore_ipv4"):
+                    validate_restore_static_ipv4(client,network,info["_restore_ipv4"])
             job["phase"]="recreating"
             job["create_pending"]=True
             backup_save(job)
