@@ -4325,6 +4325,15 @@ def validate_restore_volume(client,name,source):
     return local
 
 
+def require_restore_storage_approval(payload,info,items):
+    if not info.get("_restore_cross_server"):
+        return
+    required=sorted(x["source"] for x in items if x["existed"] and not x.get("volume"))
+    approved=payload.get("preserve_existing_paths",[])
+    if not isinstance(approved,list) or not all(isinstance(x,str) for x in approved) or sorted(approved)!=required:
+        raise AppError("Destination storage changed or existing directories were not explicitly approved: "+", ".join(required),409)
+
+
 def restore_plan(payload, group_provider=False):
     matches = [v for v in backup_catalog(str(payload.get("root") or "")) if v["id"] == payload.get("id") and v["path"] == payload.get("path")]
     if len(matches) != 1:
@@ -4367,10 +4376,8 @@ def restore_plan(payload, group_provider=False):
             continue
         seen.add(source)
         local=host_to_local(source)
-        if cross_server and local.exists():
-            # Do not overwrite unrelated destination storage. An empty named volume may be explicitly prepared.
-            if kind!="volume" or not local.is_dir() or any(local.iterdir()):
-                raise AppError("Cross-server recovery requires unused destination storage: "+source,409)
+        if cross_server and local.exists() and kind=="volume" and (not local.is_dir() or any(local.iterdir())):
+            raise AppError("Cross-server recovery requires an empty named volume: "+source,409)
         if (local.exists() and not local.is_dir()) or (not local.exists() and (not recreate or kind=="volume")) or local.is_symlink() or os.path.ismount(local):
             raise AppError("Restore requires an existing ordinary directory: "+source,409)
         assert_no_nested_mounts(local)
@@ -4506,6 +4513,7 @@ def restore_worker(job,payload):
         job["status"]="running"
         backup_progress(job,"preflight","Validating backup and destination")
         version,folder,info,items=restore_plan(payload)
+        require_restore_storage_approval(payload,info,items)
         recreate=info.get("_restore_recreate",False)
         cross_server=info.get("_restore_cross_server",False)
         if cross_server and payload.get("cross_server_confirmed") is not True:
@@ -4540,6 +4548,11 @@ def restore_worker(job,payload):
             for part in Path(item["archive"]).parts:
                 archive=safe_backup_child(archive,part)
             extract_restore_archive(archive,stage,local.name)
+        # Re-run preflight after extraction, before any live storage mutation.
+        _,_,fresh_info,fresh_items=restore_plan(payload)
+        require_restore_storage_approval(payload,fresh_info,fresh_items)
+        if fresh_info.get("_restore_recreate")!=recreate or (not recreate and fresh_info.get("Id")!=cid) or fresh_items!=items:
+            raise AppError("Restore destination changed during preparation; retry preflight",409)
         backup_progress(job,"stopping","Preparing target container")
         if not recreate:
             job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
@@ -4561,8 +4574,10 @@ def restore_worker(job,payload):
                 for user in volume_container_users(entry["volume"]):
                     if user["id"]!=cid:
                         raise AppError("Named volume is used by another container: "+user["name"],409)
-            if local.exists()!=entry["existed"]:
+            if local.exists()!=entry["existed"] or local.is_symlink():
                 raise AppError("Restore path changed during staging",409)
+            if (local.parent/entry["original"]).exists() or (local.parent/entry["original"]).is_symlink():
+                raise AppError("Recovery directory collision",409)
             entry["installing"]=True
             backup_save(job)
             if entry.get("volume"):
@@ -4596,6 +4611,7 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
+        job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
         job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
     except Exception as exc:
         try:
@@ -4689,6 +4705,8 @@ def group_restore_worker(job,payload):
         job["status"]="running"
         backup_progress(job,"preflight","Verifying complete group")
         members=plan_group_restore(payload)
+        if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
+            raise AppError("Confirm host runtime dependencies",409)
         client=DockerClient()
         # All images and archives are staged before creating any container.
         staged=[]
@@ -4708,6 +4726,9 @@ def group_restore_worker(job,payload):
                 for part in Path(item["archive"]).parts:
                     archive=safe_backup_child(archive,part)
                 extract_restore_archive(archive,stage,local.name)
+        fresh=plan_group_restore(payload)
+        if [(m,info,items) for m,_,info,items in fresh]!=[(m,info,items) for m,_,info,items in members]:
+            raise AppError("Group destination changed during staging",409)
         for entry in staged:
             local=host_to_local(entry["source"])
             if local.exists():
@@ -4766,6 +4787,7 @@ def start_restore(payload):
         if payload.get("confirmed") is not True:
             raise AppError("Restore requires explicit confirmation",400)
         version,folder,info,items=restore_plan(payload)
+        require_restore_storage_approval(payload,info,items)
         if info.get("_restore_cross_server") and payload.get("cross_server_confirmed") is not True:
             raise AppError("Cross-server recovery requires explicit approval",409)
         job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
@@ -5049,7 +5071,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

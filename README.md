@@ -116,3 +116,7 @@ Backup history refreshes operation status every two seconds while the view is op
 ### Stopped VPN group recreation preview
 
 Restore group validates every member of a dated group manifest, stages exact images and independent unused bind directories, and recreates missing containers provider-first with dependent NetworkMode rewritten to the new provider ID. All containers remain stopped with restart disabled. Fence original workloads and disable Unraid autostart before starting manually in provider-first order. Existing containers, existing data paths, named volumes, shared storage, Compose and automatic group startup are excluded. A partial failure retains the journal and data for manual recovery; automatic group rollback and template restoration are not implemented. Live progress is shown in Backup history.
+
+### Cross-server existing appdata recovery
+
+For missing destination containers, existing independent bind directories can now be explicitly approved for preservation and replacement. The exact path list must match at start and immediately before mutation. Existing containers, shared storage, unsafe paths and nonempty named volumes remain blocked. Original directories are renamed into unique adjacent recovery paths and shown in operation history; no merge is performed. Cross-server containers remain stopped with restart disabled. Group recovery still requires unused storage; it now repeats preflight after staging and rechecks runtime approval. Group automatic rollback remains pending.

@@ -187,3 +187,14 @@ class BackupTests(unittest.TestCase):
             m.group_restore_order([dependent])
         with self.assertRaises(m.AppError):
             m.group_restore_order([dependent,{**provider,"network_provider":"b"}])
+
+    def test_cross_server_existing_path_requires_exact_approval(self):
+        info={"_restore_cross_server":True}
+        items=[{"source":"/mnt/user/appdata/prunemate","existed":True,"volume":None}]
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval({},info,items)
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval({"preserve_existing_paths":["/mnt/user/appdata/other"]},info,items)
+        m.require_restore_storage_approval({"preserve_existing_paths":["/mnt/user/appdata/prunemate"]},info,items)
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval({"preserve_existing_paths":["/mnt/user/appdata/prunemate"]},info,[])
