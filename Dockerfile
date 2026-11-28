@@ -7,7 +7,8 @@ LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER
       org.opencontainers.image.description="Move one Docker container and its persistent data between two paired Unraid servers" \
       org.opencontainers.image.version="${APP_VERSION}"
 
-RUN apk add --no-cache rsync docker-cli ca-certificates coreutils acl attr tzdata \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache rsync docker-cli ca-certificates coreutils acl attr tzdata 'krb5-libs>=1.22.3-r0' \
     && mkdir -p /app/web /data /host/mnt /host/var/lib/docker/volumes /host/boot/config/plugins/dockerMan/templates-user
 
 WORKDIR /app
@@ -34,6 +35,6 @@ ENV VFE_BUILD_VERSION=${APP_VERSION} \
 
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.2:${WEB_PORT}/healthz >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.1:${WEB_PORT}/healthz >/dev/null || exit 1
 
 CMD ["python", "/app/app.py"]
