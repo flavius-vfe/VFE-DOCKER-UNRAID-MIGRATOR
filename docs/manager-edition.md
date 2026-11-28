@@ -17,3 +17,10 @@ Finish all operations and resolve recovery-required jobs, back up agent appdata,
 ## Known limits
 
 Remote migration log deletion and legacy plugin archive import are not implemented. See the [stable release notes](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases/tag/v0.0.3) for the supported recovery scope.
+
+## Clean Manager naming (0.0.4 maintenance release)
+
+The next stable Manager release uses `vfe-docker-unraid-manager` as its container name, `/mnt/user/appdata/vfe-docker-unraid-manager` as its default appdata, and `my-vfe-docker-unraid-manager.xml` as its template. Ports remain 8230/8231. [Check publication status](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/actions/runs/46198779048) before installing 0.0.4. The current published 0.0.3 template and image remain unchanged.
+
+Existing users can keep their existing appdata and name when upgrading. For a clean rename, follow the [verified-copy upgrade procedure](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/blob/release/backup-manager/INSTALL-UNRAID.md); never delete the old directory or run both copies of the same server identity.
+

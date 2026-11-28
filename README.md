@@ -50,7 +50,13 @@ ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3
 
 Both stable images are published. Existing 0.0.2 users do not need to change anything. The development tag `0.0.3-beta.1` remains a separate testing channel, not the stable Manager installation. The Manager template retains its historical container name and appdata path for compatibility; the `-beta` suffix in those paths does not indicate the release channel.
 
-## Installation separation
+## Clean Manager naming (0.0.4 maintenance release)
+
+The next stable Manager release uses `vfe-docker-unraid-manager` as its container name, `/mnt/user/appdata/vfe-docker-unraid-manager` as its default appdata, and `my-vfe-docker-unraid-manager.xml` as its template. Ports remain 8230/8231. [Check publication status](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/actions/runs/46198779048) before installing 0.0.4. The current published 0.0.3 template and image remain unchanged.
+
+Existing users can keep their existing appdata and name when upgrading. For a clean rename, follow the [verified-copy upgrade procedure](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/blob/release/backup-manager/INSTALL-UNRAID.md); never delete the old directory or run both copies of the same server identity.
+
+## Installation separation (published 0.0.2 and 0.0.3)
 
 | Setting | Migration | Manager (stable edition) |
 |---|---|---|

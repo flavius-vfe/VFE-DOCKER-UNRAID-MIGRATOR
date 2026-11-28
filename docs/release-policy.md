@@ -6,3 +6,5 @@
 - Before release: verify both CI workflows, test disposable and real recovery including rollback, validate template and version metadata, verify existing stable image digest, check package visibility, and publish a new version only if absent. Verify the new manifest and unchanged 0.0.2 digest before updating public documentation.
 - Keep separate templates and appdata; do not run conflicting operations through multiple agents. No HTTPS requirement for LAN operations.
 - GitHub releases and Community Applications entries must identify the edition explicitly. CA submission/acceptance is separate from storing XML in GitHub.
+
+- Manager 0.0.4 naming maintenance uses a new numbered release, protecting both historical appdata and the clean Manager path. Publishing verifies that both previously published stable registry manifests remain unchanged. Historical templates remain valid for their respective releases.
