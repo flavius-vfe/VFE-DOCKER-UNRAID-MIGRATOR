@@ -105,3 +105,18 @@ class BackupTests(unittest.TestCase):
             self.assertTrue(m.active_destination_transaction())
             m.atomic_write_json(p,{"status":"completed"})
             self.assertFalse(m.remote_backup_active())
+
+    def test_kernel_modules_are_runtime_only(self):
+        mount={"Type":"bind","Source":"/lib/modules","Destination":"/lib/modules","RW":True}
+        dependency=m.backup_runtime_dependency(mount)
+        self.assertEqual(dependency["kind"],"kernel_modules")
+        self.assertFalse(dependency["archive"])
+        self.assertEqual(dependency["restore_mode"],"ro")
+        for source in ("/lib","/lib/modules-extra","/etc","/dev","/proc"):
+            self.assertIsNone(m.backup_runtime_dependency({**mount,"Source":source}))
+        self.assertIsNone(m.backup_runtime_dependency({**mount,"Destination":"/other"}))
+    def test_recreate_kernel_mount_read_only(self):
+        image="sha256:"+"a"*64
+        info={"Config":{},"HostConfig":{"NetworkMode":"bridge"},"Mounts":[{"Type":"bind","Source":"/lib/modules","Destination":"/lib/modules","RW":True}]}
+        result=m.recreate_payload(info,{"image_id":image},"job")
+        self.assertEqual(result["HostConfig"]["Binds"],["/lib/modules:/lib/modules:ro"])

@@ -1047,7 +1047,8 @@ async function restoreBackupVersion(id){
     const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
     if(plan.recreate&&plan.socket&&!confirm("Reconnect the archived Docker socket mount? This grants host-level Docker control."))return;
-    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket})});
+    if(plan.recreate&&plan.modules&&!confirm("Reconnect the host kernel modules at /lib/modules as read-only? The modules are not restored from backup."))return;
+    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules})});
     flash("Restore started. Check backup operations for progress.");
     await loadBackupHistory();
   }catch(e){flash(e.message,"bad");}

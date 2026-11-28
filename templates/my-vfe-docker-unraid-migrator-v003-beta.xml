@@ -36,4 +36,5 @@
   <Config Name="Destination Health Timeout" Target="HEALTH_TIMEOUT" Default="120" Mode="" Description="Maximum seconds to wait for destination health validation." Type="Variable" Display="advanced" Required="false" Mask="false">120</Config>
   <Config Name="Destination Stable Period" Target="HEALTH_STABLE_SECONDS" Default="15" Mode="" Description="Seconds the destination must stay running and healthy without restart." Type="Variable" Display="advanced" Required="false" Mask="false">15</Config>
   <Config Name="Shared backup lock" Target="/host/var/lock" Default="/var/lock" Mode="rw" Description="Coordinates with host backup plugin" Type="Path" Display="advanced" Required="true" Mask="false">/var/lock</Config>
+  <Config Name="Host Kernel Modules" Target="/host/lib/modules" Default="/lib/modules" Mode="ro" Description="Optional read-only kernel module availability check for VPN container recreation; never archived." Type="Path" Display="advanced" Required="false" Mask="false">/lib/modules</Config>
 </Container>

@@ -96,3 +96,7 @@ Local restore supports existing standard Docker named volumes with the original 
 ### Remote backup replication preview
 
 Select a paired destination in Backup. The local verified backup is always retained; the source resumes before remote copying. The remote root must already exist and be dedicated to backup storage. The destination uses a signed peer reservation, source-IP-restricted temporary rsync receiver, signed manifest digests and checksum verification before publishing dated versions. Browse the destination agent's Backup history to discover copies. Remote status is separate from local success. Unencrypted HTTP/rsync: trusted isolated LAN only. Remote scheduling, remote restore, retry of interrupted transfers, and cleanup of partial receive/send directories remain manual or unsupported. Update both agents to the same beta build before use.
+
+### VPN kernel module runtime mounts
+
+The exact bind `/lib/modules:/lib/modules` is a host runtime dependency, not backup data. It is recorded in manifests and never archived; the original container configuration remains recorded. A deleted container can reconnect this mount read-only after explicit approval and a destination running-kernel module availability check. For that recreation check, existing beta installations need an optional read-only path mapping from host `/lib/modules` to agent `/host/lib/modules`. Backup itself does not need this new mapping. Other system paths remain blocked. VPN namespace dependency groups are still unsupported.

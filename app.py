@@ -3372,6 +3372,29 @@ def backup_save(job):
     atomic_write_json(backup_root() / (job["id"] + ".json"), job)
 
 
+def backup_runtime_dependency(mount):
+    if mount.get("Type") != "bind":
+        return None
+    source = mount.get("Source")
+    target = mount.get("Destination")
+    # Exact allowlist: never make arbitrary system paths eligible for archives.
+    if source == "/lib/modules" and target == "/lib/modules":
+        return {"source":source,"target":target,"kind":"kernel_modules","archive":False,"restore_mode":"ro"}
+    if source == "/var/run/docker.sock" and target == "/var/run/docker.sock":
+        return {"source":source,"target":target,"kind":"docker_socket","archive":False,"restore_mode":mount.get("Mode") or ("rw" if mount.get("RW",True) else "ro")}
+    return None
+
+
+def validate_backup_runtime_dependency(dependency):
+    if dependency["kind"] == "kernel_modules":
+        local = HOST_PREFIX / "lib/modules"
+        if not local.is_dir() or local.is_symlink() or not (local / os.uname().release).is_dir():
+            raise AppError("Host kernel modules unavailable for the running kernel. Add a read-only /lib/modules to /host/lib/modules mapping to this beta agent and retry.",409)
+    elif dependency["kind"] == "docker_socket":
+        if not stat.S_ISSOCK(Path("/var/run/docker.sock").stat().st_mode):
+            raise AppError("Destination Docker socket is unavailable",409)
+
+
 def backup_plan(payload):
     client = DockerClient()
     ids = payload.get("container_ids")
@@ -3399,9 +3422,14 @@ def backup_plan(payload):
             raise AppError("VPN namespace and Compose dependency groups are not supported by this backup beta", 409)
         name = str(info.get("Name") or cid).lstrip("/")
         items = []
+        runtime_dependencies = []
         for mount in info.get("Mounts") or []:
             source = str(mount.get("Source") or "")
-            if source == "/var/run/docker.sock" or mount.get("Type") == "tmpfs":
+            dependency=backup_runtime_dependency(mount)
+            if dependency:
+                runtime_dependencies.append(dependency)
+                continue
+            if mount.get("Type") == "tmpfs":
                 continue
             if mount.get("Type") not in {"bind", "volume"}:
                 raise AppError(f"Unsupported mount on {name}: {source}", 409)
@@ -3416,7 +3444,7 @@ def backup_plan(payload):
                 if not volume or volume.get("Driver") != "local" or volume.get("Options"):
                     raise AppError("Nonstandard Docker volume is not supported", 409)
             items.append({"source": source, "target": mount.get("Destination"), "type": mount.get("Type"), "volume": mount.get("Name"), "mode": mount.get("Mode")})
-        plans.append({"id": cid, "name": name, "mounts": items, "inspect": info, "running": bool((info.get("State") or {}).get("Running")), "restart": (info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}})
+        plans.append({"id": cid, "name": name, "mounts": items, "runtime_dependencies":runtime_dependencies, "inspect": info, "running": bool((info.get("State") or {}).get("Running")), "restart": (info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}})
     for other in client.containers():
         cid = other.get("Id")
         if cid in selected:
@@ -3973,7 +4001,7 @@ def backup_worker(job, payload):
             name, xml = find_saved_template(p["name"])
             if xml:
                 (folder / ("my-" + component + ".xml")).write_text(xml, encoding="utf-8")
-            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"files":[]}
+            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"runtime_dependencies":p.get("runtime_dependencies",[]),"files":[]}
             seen = {}
             for m in p["mounts"]:
                 source = m["source"]
@@ -4086,7 +4114,9 @@ def validate_recreate_config(info, manifest, folder, client):
     for mount in info.get("Mounts",[]):
         source=mount.get("Source")
         target=mount.get("Destination")
-        if source=="/var/run/docker.sock" and mount.get("Type")=="bind":
+        dependency=backup_runtime_dependency(mount)
+        if dependency:
+            validate_backup_runtime_dependency(dependency)
             continue
         kind=mount.get("Type")
         if kind not in {"bind","volume"} or (source,target,kind,mount.get("Name") if kind=="volume" else None) not in archived:
@@ -4136,7 +4166,8 @@ def recreate_payload(info,manifest,job_id):
         source,target=(m.get("Name") if m.get("Type")=="volume" else m["Source"]),m["Destination"]
         if not source or ":" in source or ":" in target:
             raise AppError("Unsupported colon in bind path",409)
-        mode=m.get("Mode") or ("rw" if m.get("RW",True) else "ro")
+        dependency=backup_runtime_dependency(m)
+        mode=dependency["restore_mode"] if dependency else (m.get("Mode") or ("rw" if m.get("RW",True) else "ro"))
         host["Binds"].append(source+":"+target+":"+mode)
     result["HostConfig"]=host
     return result
@@ -4335,6 +4366,8 @@ def restore_worker(job,payload):
         if recreate:
             if any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])) and payload.get("socket_confirmed") is not True:
                 raise AppError("Docker socket reconnection requires explicit approval",409)
+            if any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[])) and payload.get("modules_confirmed") is not True:
+                raise AppError("Read-only kernel module reconnection requires explicit approval",409)
             recreate_image(client,manifest,folder)
         job.update(status="running",phase="staging",restore_entries=[],runtime=[],recreate=recreate,container_name=manifest["container_name"])
         backup_save(job)
@@ -4706,7 +4739,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[]))})
+                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/start":
