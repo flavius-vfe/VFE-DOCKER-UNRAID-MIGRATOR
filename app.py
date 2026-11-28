@@ -3366,9 +3366,40 @@ def backup_records():
     return sorted(result, key=lambda x: x["created_at"], reverse=True)
 
 
+def clear_backup_operation_logs():
+    # Keep internal records: retention ownership, recovery and audit metadata
+    # must not disappear when clearing the user-facing operation list.
+    with MIGRATION_START_LOCK:
+        if backup_active() or active_destination_transaction():
+            raise AppError("Wait for active operations or resolve recovery before clearing logs",409)
+        cleared=0
+        for job in backup_records():
+            if job.get("status") in {"completed","failed","rolled_back"} and not job.get("runtime") and not job.get("history_hidden"):
+                job["history_hidden"]=True
+                job.pop("events",None)
+                backup_save(job)
+                cleared+=1
+        return {"cleared":cleared}
+
+
+def backup_progress(job,phase,detail="",done=None,total=None):
+    job["phase"]=phase
+    job["detail"]=detail
+    job["units_done"]=done
+    job["units_total"]=total
+    backup_save(job)
+
+
 def backup_save(job):
     backup_root().mkdir(parents=True, exist_ok=True)
     os.chmod(backup_root(), 0o700)
+    job["updated_at"]=utc_now()
+    if not job.get("history_hidden"):
+        events=job.setdefault("events",[])
+        event={"phase":job.get("phase","queued"),"detail":job.get("detail",""),"status":job.get("status","queued")}
+        if not events or any(events[-1].get(k)!=v for k,v in event.items()):
+            events.append({**event,"at":job["updated_at"]})
+            job["events"]=events[-200:]
     atomic_write_json(backup_root() / (job["id"] + ".json"), job)
 
 
@@ -4031,7 +4062,16 @@ def replicate_backup(job,payload,server_dir,stamp):
             copy_snapshot(folder,target)
             expected.append({"id":v["id"],"container_name":v["container_name"],"manifest_sha256":backup_digest(target/"manifest.json")})
         receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_path"]},timeout=60)
-        run_rsync_local_path(stage,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False)
+        def transfer_progress(byte_count,percent):
+            # rsync progress2 is an estimate of transfer progress, not total job progress.
+            now=time.monotonic()
+            if now-transfer_progress.last>=1:
+                transfer_progress.last=now
+                backup_progress(job,"remote_transfer","Transferring archives: "+str(byte_count)+" bytes",min(100,max(0,percent)),100)
+        transfer_progress.last=0
+        backup_progress(job,"remote_transfer","Sending verified archives to paired server")
+        run_rsync_local_path(stage,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False,progress_callback=transfer_progress)
+        backup_progress(job,"remote_verify","Waiting for destination checksum verification")
         result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":stamp,"versions":expected},timeout=TRANSFER_TIMEOUT)
         if result.get("status")!="completed":
             raise AppError("Remote backup publication not confirmed",409)
@@ -4073,6 +4113,7 @@ def backup_worker(job, payload):
         job["runtime"]=[{k:p[k] for k in ("id","running","restart","network_provider")} for p in plans]
         backup_save(job)
         for p in reversed(plans):
+            backup_progress(job,"stopping","Stopping "+p["name"])
             client.set_restart_policy(p["id"], {"Name":"no","MaximumRetryCount":0})
             if p["running"]:
                 client.stop_container(p["id"])
@@ -4081,7 +4122,8 @@ def backup_worker(job, payload):
         job["phase"] = "archiving"
         backup_save(job)
         versions = []
-        for p in plans:
+        for index,p in enumerate(plans):
+            backup_progress(job,"archiving","Capturing "+p["name"],index,len(plans))
             component = backup_component(p["name"])
             folder = stage / component
             folder.mkdir(mode=0o700)
@@ -4100,6 +4142,7 @@ def backup_worker(job, payload):
                     sub = folder / category
                     sub.mkdir(mode=0o700, exist_ok=True)
                     archive = sub / (backup_component(local.name) + "-" + str(len(seen)+1) + ".tar.gz")
+                    backup_progress(job,"archiving",p["name"]+": "+source,index,len(plans))
                     subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-czf",str(archive),"-C",str(local.parent),"--",local.name],check=True,timeout=TRANSFER_TIMEOUT)
                     seen[source] = str(archive.relative_to(folder))
                 manifest["mounts"].append({**m,"archive":seen[source]})
@@ -4108,6 +4151,7 @@ def backup_worker(job, payload):
                 if not IMAGE_ID_RE.fullmatch(image):
                     raise AppError("Invalid source image identity",409)
                 archive = folder / (component + "-image.tar")
+                backup_progress(job,"archiving","Saving exact image for "+p["name"],index,len(plans))
                 subprocess.run(["docker","image","save","-o",str(archive),image],check=True,timeout=TRANSFER_TIMEOUT)
                 manifest["image_archive"] = archive.name
             atomic_write_json(folder / "networks.json", network_blueprint(client, p["inspect"]))
@@ -4118,6 +4162,7 @@ def backup_worker(job, payload):
                     manifest["files"].append({"name":str(file.relative_to(folder)),"sha256":backup_digest(file),"bytes":file.stat().st_size})
             atomic_write_json(folder / "manifest.json", manifest)
             (folder / "checksums.sha256").write_text("".join(x["sha256"]+"  "+x["name"]+"\n" for x in manifest["files"]),encoding="utf-8")
+            backup_progress(job,"verifying","Verifying "+p["name"],index,len(plans))
             verify_backup_folder(folder)
             parent = safe_backup_child(server_dir, component)
             parent.mkdir(mode=0o700,exist_ok=True)
@@ -4125,13 +4170,13 @@ def backup_worker(job, payload):
             if final.exists():
                 raise AppError("Backup version already exists",409)
             versions.append((folder,final,manifest))
-        job["phase"] = "verifying"
-        backup_save(job)
+        backup_progress(job,"restarting","Recovering original container runtime")
         errors = backup_recover_runtime(job)
         if errors:
             raise AppError("Source runtime recovery failed: " + "; ".join(errors),500)
         job["runtime"] = []
         backup_save(job)
+        backup_progress(job,"publishing","Publishing verified backup versions")
         group = safe_backup_child(server_dir, "_backup_groups")
         group.mkdir(mode=0o700,exist_ok=True)
         group_file = safe_backup_child(group, stamp+".json")
@@ -4148,12 +4193,14 @@ def backup_worker(job, payload):
             job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"])
             backup_save(job)
             replicate_backup(job,payload,server_dir,stamp)
+        backup_progress(job,"retention","Checking retention policy")
         try:
             backup_retention(job,payload)
         except Exception as exc:
             job["retention_result"]="Retention skipped: "+str(exc)
-        job.update(status="completed",phase="completed")
+        job.update(status="completed",phase="completed",detail="Local backup verified",units_done=None,units_total=None)
     except Exception as exc:
+        backup_progress(job,"recovering","Recovering original runtime after backup failure")
         errors = backup_recover_runtime(job)
         job.update(status="recovery_required" if errors else "failed",phase="failed",error=str(exc),recovery_errors=errors)
         if not errors:
@@ -4179,8 +4226,8 @@ def start_backup(payload):
             if payload.get("remote_confirmed") is not True:
                 raise AppError("Remote backup requires trusted LAN confirmation",400)
             signed_peer_json(payload["destination_server_id"],"/peer/backup/preflight","POST",{"root":payload["remote_path"]},timeout=60)
-        backup_plan(payload)
-        job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
+        _, plans=backup_plan(payload)
+        job = {"id":str(uuid.uuid4()),"container_names":[p["name"] for p in plans],"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
         backup_save(job)
         threading.Thread(target=backup_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
@@ -4455,6 +4502,8 @@ def restore_worker(job,payload):
     try:
         lock=open("/host/var/lock/backup-unraid.lock","a")
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        job["status"]="running"
+        backup_progress(job,"preflight","Validating backup and destination")
         version,folder,info,items=restore_plan(payload)
         recreate=info.get("_restore_recreate",False)
         cross_server=info.get("_restore_cross_server",False)
@@ -4468,10 +4517,12 @@ def restore_worker(job,payload):
                 raise AppError("Docker socket reconnection requires explicit approval",409)
             if any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[])) and payload.get("modules_confirmed") is not True:
                 raise AppError("Read-only kernel module reconnection requires explicit approval",409)
+            backup_progress(job,"image","Recovering exact Docker image")
             recreate_image(client,manifest,folder)
         job.update(status="running",phase="staging",restore_entries=[],runtime=[],recreate=recreate,container_name=manifest["container_name"])
         backup_save(job)
         for i,item in enumerate(items):
+            backup_progress(job,"staging","Extracting "+item["source"],i,len(items))
             local=host_to_local(item["source"])
             if item.get("volume"):
                 validate_restore_volume(client,item["volume"],item["source"])
@@ -4488,7 +4539,7 @@ def restore_worker(job,payload):
             for part in Path(item["archive"]).parts:
                 archive=safe_backup_child(archive,part)
             extract_restore_archive(archive,stage,local.name)
-        job["phase"]="stopping"
+        backup_progress(job,"stopping","Preparing target container")
         if not recreate:
             job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
             backup_save(job)
@@ -4499,9 +4550,9 @@ def restore_worker(job,payload):
                 raise AppError("Restore target did not stop",409)
         elif find_container_by_name(manifest["container_name"]):
             raise AppError("Container name became occupied",409)
-        job["phase"]="restoring"
-        backup_save(job)
-        for entry in job["restore_entries"]:
+        backup_progress(job,"restoring","Installing verified data")
+        for index,entry in enumerate(job["restore_entries"]):
+            backup_progress(job,"restoring","Replacing "+entry["source"],index,len(job["restore_entries"]))
             local=host_to_local(entry["source"])
             assert_no_nested_mounts(local)
             if entry.get("volume"):
@@ -4533,8 +4584,7 @@ def restore_worker(job,payload):
             if cross_server:
                 job["recovery_note"]="Recovered container is stopped with restart disabled. Confirm original source is fenced before manually starting. Unraid autostart must remain disabled."
             backup_save(job)
-        job["phase"]="validating"
-        backup_save(job)
+        backup_progress(job,"validating","Recovering runtime and checking health")
         restore_runtime(job)
         if recreate:
             template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
@@ -4545,9 +4595,10 @@ def restore_worker(job,payload):
                 save_unraid_template(manifest["container_name"],template.read_text())
             elif template.exists():
                 job["template_note"]="Existing Unraid template retained"
-        job.update(status="completed",phase="completed",runtime=[])
+        job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
     except Exception as exc:
         try:
+            backup_progress(job,"recovering","Attempting restore rollback")
             rollback_restore_job(job)
             job.update(status="failed",phase="rolled_back",runtime=[],error=str(exc))
         except Exception as recovery:
@@ -4720,7 +4771,7 @@ class Handler(BaseHTTPRequestHandler):
                 query=urllib.parse.parse_qs(parsed.query)
                 self._json(200,{"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
             elif path == "/api/backups":
-                self._json(200, {"jobs": backup_records()})
+                self._json(200, {"jobs": [j for j in backup_records() if not j.get("history_hidden")]})
             elif path == "/api/jobs":
                 self._json(200, {"jobs": list_jobs()})
             elif path.startswith("/api/jobs/"):
@@ -4849,6 +4900,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/backups/plan":
                 root,plans=backup_plan(payload)
                 self._json(200,{"start_order":[p["name"] for p in plans],"stop_order":[p["name"] for p in reversed(plans)],"dependencies":[{"container":p["name"],"provider":next(q["name"] for q in plans if q["id"]==p["network_provider"])} for p in plans if p["network_provider"]]})
+            elif path == "/api/backups/clear-operations":
+                self._json(200,clear_backup_operation_logs())
             elif path == "/api/backups/start":
                 self._json(202, start_backup(payload))
             elif path == "/api/image/check":

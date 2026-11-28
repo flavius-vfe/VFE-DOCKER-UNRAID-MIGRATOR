@@ -157,3 +157,24 @@ class BackupTests(unittest.TestCase):
         b={"Id":"b"*64,"Name":"/b","HostConfig":{"NetworkMode":"container:a"}}
         with self.assertRaises(m.AppError):
             m.backup_dependency_order([a,b],{a["Id"],b["Id"]})
+
+    def test_clear_operation_logs_preserves_internal_records(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m,"DATA_DIR",Path(tmp)):
+            m.backup_save({"id":"done","created_at":"now","status":"completed","phase":"completed","versions":[{"id":"archive"}]})
+            with patch.object(m,"active_destination_transaction",return_value=False):
+                self.assertEqual(m.clear_backup_operation_logs()["cleared"],1)
+            job=m.backup_records()[0]
+            self.assertTrue(job["history_hidden"])
+            self.assertEqual(job["versions"],[{"id":"archive"}])
+            self.assertNotIn("events",job)
+            m.backup_save({"id":"active","created_at":"now","status":"running"})
+            with self.assertRaises(m.AppError):
+                m.clear_backup_operation_logs()
+    def test_progress_persists_phase_and_events(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m,"DATA_DIR",Path(tmp)):
+            job={"id":"progress","created_at":"now","status":"running"}
+            m.backup_progress(job,"archiving","container one",0,2)
+            m.backup_progress(job,"verifying","container one",1,2)
+            stored=m.backup_records()[0]
+            self.assertEqual(stored["units_done"],1)
+            self.assertEqual([e["phase"] for e in stored["events"]],["archiving","verifying"])

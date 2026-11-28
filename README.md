@@ -108,3 +108,7 @@ Remote backup preflight creates a missing dedicated destination directory under 
 ### VPN dependency-aware backup preview
 
 Select the entire network namespace group (provider and all consumers). Preflight resolves Docker container names/IDs, rejects incomplete groups and cycles, and displays stop and recovery order. Consumers stop before providers; providers recover before consumers, with health checks where available. Dependency identities are retained in individual manifests and local/replicated group manifests. Group restore, Compose, legacy links and volumes-from are still excluded. Schedule profiles must select the complete group. This is not a VPN leak test; validate on disposable containers first.
+
+### Live backup and restore operations
+
+Backup history refreshes operation status every two seconds while the view is open. It displays current phase, container or storage item, phase-level counts, estimated rsync transfer progress and a persisted event log. Long-running archive/image operations use indeterminate progress rather than fabricated percentages. Clear operation logs hides terminal records and removes their displayed event history while preserving internal retention ownership, archive paths and recovery metadata. Active and recovery-required operations are protected. Group restore remains a future milestone.

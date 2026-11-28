@@ -979,13 +979,53 @@ async function loadBackupContainers(){
     $("backupContainers").innerHTML=(result.containers||[]).map(c=>'<label class="check-row"><input type="checkbox" class="backup-select" value="'+escapeHtml(c.id)+'"><span><strong>'+escapeHtml(c.name)+'</strong><small>'+escapeHtml(c.image)+' · '+escapeHtml(c.state)+'</small></span></label>').join("");
   }catch(e){flash(e.message,"bad");}
 }
+let backupPollTimer=null, backupPollBusy=false, trackedBackupId=null, backupSeenActive=new Set(), backupExpanded=new Set();
+const backupTerminal=j=>["completed","failed","rolled_back","recovery_required"].includes(j.status);
+function renderBackupOperations(jobs){
+  const root=$("backupHistory");
+  root.querySelectorAll("details[data-job]").forEach(d=>{if(d.open)backupExpanded.add(d.dataset.job);else backupExpanded.delete(d.dataset.job);});
+  root.innerHTML=jobs.map(j=>{
+    const active=!backupTerminal(j), warning=j.status==="recovery_required"||(j.remote_status&&j.remote_status!=="completed"&&!active);
+    const status=j.status==="completed"&&warning?"Local completed / remote "+j.remote_status:j.status;
+    const units=Number.isFinite(j.units_done)&&Number.isFinite(j.units_total)&&j.units_total>0;
+    const title=(j.type==="restore"?"Restore":"Backup")+" · "+(j.container_name||(j.container_names||[]).join(", ")||"");
+    const progress=active?(units?'<progress max="'+j.units_total+'" value="'+Math.max(0,Math.min(j.units_total,j.units_done))+'"></progress><small>'+escapeHtml(j.phase==="remote_transfer"?"Estimated transfer: "+j.units_done+"%":j.units_done+" / "+j.units_total+" items in phase")+'</small>':'<progress></progress><small>Working…</small>'):"";
+    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.retention_result,...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small><details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
+  }).join("")||'<p class="muted">No operation logs.</p>';
+}
+async function pollBackupOperations(){
+  if(backupPollBusy||state.currentView!=="backup-history")return;
+  backupPollBusy=true;
+  try{
+    const result=await api("/api/backups"),jobs=result.jobs||[];
+    renderBackupOperations(jobs);
+    const active=jobs.filter(j=>!backupTerminal(j));
+    const finished=jobs.filter(j=>backupTerminal(j)&&backupSeenActive.has(j.id));
+    active.forEach(j=>backupSeenActive.add(j.id));
+    if(finished.length){
+      finished.forEach(j=>backupSeenActive.delete(j.id));
+      await loadBackupCatalog();
+    }
+    const tracked=jobs.find(j=>j.id===trackedBackupId);
+    $("backupLiveNotice").textContent=tracked?((tracked.type==="restore"?"Restore":"Backup")+" · "+tracked.status+" · "+tracked.phase+(tracked.error?" · "+tracked.error:"")+(tracked.remote_status?" · Remote: "+tracked.remote_status:"")):active.length?"Operation running — refreshing automatically.":"";
+    $("clearBackupOperations").disabled=active.length>0||jobs.some(j=>j.status==="recovery_required");
+  }catch(e){$("backupLiveNotice").textContent="Live status temporarily unavailable: "+e.message+" — retrying.";}
+  finally{backupPollBusy=false;}
+}
 async function loadBackupHistory(){
   await loadBackupCatalog();
-  try{
-    const result=await api("/api/backups");
-    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+(j.status==="completed"&&j.remote_status&&j.remote_status!=="completed"?"Local completed / remote "+j.remote_status:j.status))+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml((j.archive_path||j.error||"")+(j.remote_status?" · Remote: "+j.remote_status:"")+(j.remote_error?" · "+j.remote_error:"")+(j.recovery_note?" · "+j.recovery_note:""))+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
-  }catch(e){flash(e.message,"bad");}
+  await pollBackupOperations();
+  if(!backupPollTimer)backupPollTimer=setInterval(pollBackupOperations,2000);
 }
+$("clearBackupOperations").onclick=async()=>{
+  if(!confirm("Clear completed and failed backup/restore operation logs? Backup archives and internal recovery records are preserved."))return;
+  try{
+    const result=await api("/api/backups/clear-operations",{method:"POST",body:"{}"});
+    trackedBackupId=null;
+    flash("Cleared "+result.cleared+" operation records from history.");
+    await pollBackupOperations();
+  }catch(e){flash(e.message,"bad");}
+};
 $("backupRefresh").onclick=loadBackupHistory;
 $("backupStart").onclick=async()=>{
   const ids=qsa(".backup-select:checked").map(x=>x.value);
@@ -996,7 +1036,9 @@ $("backupStart").onclick=async()=>{
     const destination=$("backupDestination").value;
     const remote=destination!==localServer()?.server_id;
     if(remote&&!confirm("Remote backup uses unencrypted LAN transfer. A verified local copy is retained. Continue on this trusted network?"))return;
-    await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:destination,remote_path:$("backupRemotePath").value,remote_confirmed:remote})});
+    const job=await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:destination,remote_path:$("backupRemotePath").value,remote_confirmed:remote})});
+    trackedBackupId=job.id;
+    backupSeenActive.add(job.id);
     $("backupCatalogRoot").value=$("backupPath").value;
     showView("backup-history");
   }catch(e){flash(e.message,"bad");}
@@ -1050,8 +1092,10 @@ async function restoreBackupVersion(id){
     if(plan.cross_server&&!confirm("Recover this backup on this server? The recovered container will remain STOPPED with Docker restart disabled. Disable Unraid autostart and confirm the original is offline before manually starting."))return;
     if(plan.recreate&&plan.socket&&!confirm("Reconnect the archived Docker socket mount? This grants host-level Docker control."))return;
     if(plan.recreate&&plan.modules&&!confirm("Reconnect the host kernel modules at /lib/modules as read-only? The modules are not restored from backup."))return;
-    await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server})});
-    flash("Restore started. Check backup operations for progress.");
+    const job=await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server})});
+    trackedBackupId=job.id;
+    backupSeenActive.add(job.id);
+    flash("Restore started. Live status is displayed below.");
     await loadBackupHistory();
   }catch(e){flash(e.message,"bad");}
 }

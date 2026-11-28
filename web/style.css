@@ -234,3 +234,5 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 .history-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
 
 .backup-group summary{cursor:pointer;padding:8px}.backup-version{display:flex;gap:12px;justify-content:space-between;align-items:center;border-top:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}.backup-version small{display:block;color:var(--muted)}@media(max-width:720px){.backup-version{display:block}}
+
+.backup-operation{margin-bottom:12px}.backup-operation .job-main{width:100%;min-width:0}.backup-operation progress{width:100%;height:12px;accent-color:#ff902e}.backup-operation.operation-active{border-color:#ff902e}.backup-operation.operation-good{border-color:#39bf83}.backup-operation.operation-warn{border-color:#b99040}.backup-operation.operation-failed{border-color:#c65a62}.backup-operation details{margin-top:8px}.backup-operation summary{cursor:pointer}.backup-operation .job-logs{max-height:180px;overflow:auto;white-space:pre-wrap}#backupLiveNotice{padding:8px 0;overflow-wrap:anywhere}
