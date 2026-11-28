@@ -1371,6 +1371,7 @@ async function openRestoreOptions(id){
   root.hidden=false;root.replaceChildren();root.scrollIntoView({block:"start"});
   const el=(tag,text,parent=root)=>{const x=document.createElement(tag);if(text!=null)x.textContent=text;parent.append(x);return x;};
   const heading=el("h2","Restore Manager");
+  const steps=el("p","1. Configure → 2. Validate → 3. Approve & restore");steps.className="restore-manager-steps";
   el("p",v.container_name+" · "+v.server_name+" → "+(catalogStorageServer?.server_name||"Unknown")+" (current server only)");
   const error=el("p","Loading destination inventory…");error.setAttribute("role","status");
   const body=el("div",null);const controls=el("div",null);controls.className="restore-manager-actions";
@@ -1382,7 +1383,7 @@ async function openRestoreOptions(id){
     if(session!==restoreManagerSession)return;
     if(o.destination?.server_id!==catalogStorageServer?.server_id)throw Error("Destination changed; refresh history");
     error.textContent="";
-    const field=(parent,label,value="",type="text")=>{const l=el("label",label,parent);const i=el("input",null,l);i.type=type;if(type==="checkbox")i.checked=!!value;else i.value=value;return i;};
+    const field=(parent,label,value="",type="text")=>{const l=el("label",label,parent);const i=el("input",null,l);i.type=type;if(type==="checkbox"){l.className="restore-manager-check";i.checked=!!value;l.prepend(i);}else i.value=value;return i;};
     const pick=(parent,label,options)=>{const l=el("label",label,parent);const i=el("select",null,l);for(const [value,name] of options){const a=el("option",name,i);a.value=value;}return i;};
     const section=(title,parent=body,collapsed=false)=>{const d=el("details",null,parent);d.open=!collapsed;el("summary",title,d);return d;};
     const methods=[];
@@ -1405,12 +1406,12 @@ async function openRestoreOptions(id){
     const socket=field(basic,"Reconnect socket from archived XML (grants host-level Docker control)",false,"checkbox");
     const adapt=field(basic,"Update HOST_HOSTNAME and HOST_CONTAINERNAME to destination",true,"checkbox");
     const settings=section("2. Compare and configure");
-    const review=section("3. Review and safety approvals");
+    const review=section("3. Review and safety approvals");review.hidden=true;
     const progress=section("4. Live restoration progress");progress.hidden=true;
     const validate=el("button","Validate configuration",controls);validate.className="primary";
-    const start=el("button","Start restoration",controls);start.className="primary";start.disabled=true;
-    let draft=null,plan=null,readSettings=null,readApprovals=null,busy=false,jobId=null,revision=0;
-    const invalidate=()=>{revision++;start.disabled=true;plan=null;review.replaceChildren();el("summary","3. Review and safety approvals",review);};
+    const start=el("button","Start restoration",controls);start.className="primary";start.disabled=true;start.hidden=true;validate.disabled=true;
+    let draft=null,plan=null,readSettings=null,readApprovals=null,busy=false,jobId=null,revision=0,previewTimer=null,previewPending=false;
+    const invalidate=()=>{revision++;start.disabled=true;start.hidden=true;validate.hidden=false;plan=null;review.hidden=true;review.replaceChildren();el("summary","3. Review and safety approvals",review);steps.textContent="1. Configure → 2. Validate → 3. Approve & restore";error.textContent="Configuration not validated. Complete settings, then validate.";};
     const visible=(i,on)=>{i.parentElement.hidden=!on;};
     const refreshBasic=()=>{
       const fresh=method.value==="new"||method.value==="normal"&&!o.existing;
@@ -1423,7 +1424,7 @@ async function openRestoreOptions(id){
     };
     const basicPayload=()=>{
       const p={...base,adapt_host_metadata:!adapt.parentElement.hidden&&adapt.checked};
-      if(method.value==="new")p.alternate_name=name.value.trim();
+      if(method.value==="new"){if(!name.value.trim())throw Error("Enter a new container name");p.alternate_name=name.value.trim();}
       if(["replace","delete"].includes(method.value))p.replace_container=true;
       if(method.value==="delete")p.permanent_replace=true;
       if(!socket.parentElement.hidden&&socket.checked){p.restore_template_socket=true;p.socket_confirmed=true;}
@@ -1438,7 +1439,7 @@ async function openRestoreOptions(id){
     const stable=v=>v&&typeof v==="object"?Array.isArray(v)?v.map(stable):Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])])):v;
     const fmt=(key,v)=>{
       if(v==null||v==="")return "Not set";
-      if(key==="Ports")return Object.entries(v).flatMap(([k,bs])=>(bs||[]).map(b=>(b.HostIp||"All interfaces")+":"+b.HostPort+" → "+k)).join("\n")||"Not published";
+      if(key==="Ports")return Object.entries(v).flatMap(([k,bs])=>(bs||[]).map(b=>(!b.HostIp||b.HostIp==="0.0.0.0"?"All interfaces":b.HostIp)+":"+b.HostPort+" → "+k)).join("\n")||"Not published";
       if(key==="Mounts")return v.map(m=>m.source+" → "+m.target+" ("+m.mode+")").join("\n")||"None";
       if(key==="Restart policy")return v.Name||"no";
       if(key==="Memory limit (bytes)"||key==="CPU limit (nano CPUs)")return v===0?"Unlimited":key.startsWith("Memory")?(v/1048576)+" MiB":(v/1e9)+" CPUs";
@@ -1451,7 +1452,7 @@ async function openRestoreOptions(id){
       if(p.alternate)for(const [source,target] of Object.entries(p.storage_map||{}))storage.push([source,field(settings,"Original storage: "+source,target)]);
       if(p.alternate||p.network_selected)for(const key of (p.network_selected&&p.network_driver!=="bridge"?[]:p.port_options||[])){
         const original=p.comparison?.[0]?.original?.Ports?.[key]||[];
-        ports.push([key,field(settings,"Host port for "+key+" · original "+(original.map(b=>b.HostPort).join(", ")||"not published")+" (blank disables)",p.port_bindings?.[key]?.[0]?.HostPort||"","number")]);
+        ports.push([key,field(settings,"Host port for "+key+" · original "+(original.map(b=>b.HostPort).join(", ")||"not published")+" (blank disables)",p.port_bindings?.[key]?.[0]?.HostPort||(!draft?.alternate_ports&&original.length===1?original[0].HostPort:""),"number")]);
       }
       for(const m of p.comparison||[]){
         el("h4",m.name,settings);
@@ -1479,7 +1480,7 @@ async function openRestoreOptions(id){
             const val=m.proposed[key]??0,i=field(td,"",val,key==="Repository"?"text":"number");
             editReaders.push(e=>{if(i.value!==String(val))e[editable[key]]=key==="Repository"?i.value.trim():Number(i.value);});
           }else td.textContent=fmt(key,m.proposed[key]);
-          if(JSON.stringify(stable(m.original[key]))!==JSON.stringify(stable(m.proposed[key])))row.className="restore-comparison-changed";
+          if(key==="Ports"?fmt(key,m.original[key])!==fmt(key,m.proposed[key]):JSON.stringify(stable(m.original[key]))!==JSON.stringify(stable(m.proposed[key])))row.className="restore-comparison-changed";
         }
       }
       readSettings=p0=>{
@@ -1491,7 +1492,7 @@ async function openRestoreOptions(id){
       };
     }
     function renderApprovals(p){
-      review.replaceChildren();el("summary","3. Review and safety approvals",review);
+      review.hidden=false;review.open=true;review.replaceChildren();el("summary","3. Review and safety approvals",review);
       el("p","Server validation passed for the displayed configuration. Review all changes before starting.",review);
       el("p","Destination: "+p.destination.server_name+" · "+(p.container||p.containers?.join(" → ")),review);
       const approved=field(review,"I approve this exact configuration and destination",false,"checkbox");
@@ -1505,27 +1506,39 @@ async function openRestoreOptions(id){
       const deletion=policy?field(review,"For deletion type DELETE ORIGINAL DATA (not runtime-health-tested)") :null;
       const replacement=p.replace_id?field(review,"Type REPLACE CONTAINER — original stopped and renamed; never start it against restored data"):null;
       const permanent=method.value==="delete"?field(review,"Type DELETE PREVIOUS CONTAINER — irreversible removal of original writable layer and approved appdata after stopped recreation; backup retained"):null;
+      if(policy&&deletion){const sync=()=>{deletion.parentElement.hidden=policy.value!=="delete";if(policy.value!=="delete")deletion.value="";};policy.addEventListener("change",sync);sync();}
       readApprovals=()=>{
         if(!approved.checked||[cross,dep,modules,groupDep,existing].some(i=>i&&!i.checked))throw Error("Complete all applicable approvals");
         if(replacement&&replacement.value!=="REPLACE CONTAINER"||permanent&&permanent.value!=="DELETE PREVIOUS CONTAINER"||policy?.value==="delete"&&deletion.value!=="DELETE ORIGINAL DATA")throw Error("Enter the exact destructive confirmation phrase");
         return {confirmed:true,destination_server_id:p.destination.server_id,comparison_digest:p.comparison_digest,socket_confirmed:!!dep?.checked||!!draft.socket_confirmed,modules_confirmed:!!modules?.checked,runtime_confirmed:!!groupDep?.checked,cross_server_confirmed:!!cross?.checked,preserve_existing_paths:(p.cross_server||p.replace_id)?(p.existing_paths||[]).slice().sort():[],existing_storage_policy:policy?.value||"preserve",delete_confirmation:deletion?.value||"",existing_container_id:p.existing_container_id||"",existing_container_confirmed:!!existing?.checked,alternate_confirmed:!!p.alternate,replace_container_id:p.replace_id||"",replace_confirmation:replacement?.value||"",permanent_confirmation:permanent?.value||""};
       };
+      const ready=()=>{try{readApprovals();start.disabled=false;}catch{start.disabled=true;}};
+      review.oninput=ready;review.onchange=ready;ready();
     }
-    basic.addEventListener("input",()=>{refreshBasic();invalidate();draft=null;readSettings=null;settings.replaceChildren();el("summary","2. Compare and configure",settings);});
+    async function loadPreview(){
+      const rev=revision;previewPending=true;validate.disabled=true;error.textContent="Preparing configuration preview (not final validation)…";
+      try{
+        const p=basicPayload();const result=await request(method.value==="group"?"group-plan":"plan",p);
+        if(session!==restoreManagerSession||rev!==revision)return;
+        if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
+        draft=p;renderSettings(result);settings.open=true;error.textContent="Complete the proposed settings below, then select Validate configuration.";
+      }catch(e){if(session===restoreManagerSession&&rev===revision)error.textContent="Configuration preview: "+e.message;}
+      finally{if(session===restoreManagerSession&&rev===revision){previewPending=false;validate.disabled=!draft;}}
+    }
+    basic.addEventListener("input",()=>{refreshBasic();invalidate();draft=null;readSettings=null;validate.disabled=true;settings.replaceChildren();el("summary","2. Compare and configure",settings);el("p","Preparing updated settings. Previous detailed edits are reset when the recovery method or network changes.",settings);clearTimeout(previewTimer);previewTimer=setTimeout(loadPreview,350);});
     settings.addEventListener("input",invalidate);
-    refreshBasic();
+    refreshBasic();loadPreview();
     validate.onclick=async()=>{
-      if(busy)return;busy=true;validate.disabled=true;start.disabled=true;error.textContent="Validating…";
+      if(busy||previewPending||!draft||!readSettings)return;busy=true;validate.disabled=true;start.disabled=true;error.textContent="Validating final configuration…";
       try{
         const rev=revision;
         const p=draft&&readSettings?readSettings(draft):basicPayload();
         const result=await request(method.value==="group"?"group-plan":"plan",p);
         if(session!==restoreManagerSession||rev!==revision)return;
         if(result.destination?.server_id!==o.destination.server_id)throw Error("Destination changed");
-        const first=!draft;draft=p;plan=result;renderSettings(result);
-        if(first&&(result.alternate||result.network_selected)){error.textContent="Review storage and ports, then validate again.";return;}
-        renderApprovals(result);start.disabled=false;error.textContent="Validation completed. Review and approve the configuration.";
-      }catch(e){error.textContent=e.message;}finally{busy=false;validate.disabled=false;}
+        draft=p;plan=result;renderSettings(result);
+        renderApprovals(result);validate.hidden=true;start.hidden=false;steps.textContent="1. Configured ✓ → 2. Validated ✓ → 3. Approve & restore";error.textContent="Configuration validated. Complete the safety approvals below to enable Start restoration.";review.scrollIntoView({block:"nearest"});
+      }catch(e){error.textContent="Validation failed: "+e.message;}finally{busy=false;validate.disabled=previewPending||!draft;}
     };
     start.onclick=async()=>{
       if(busy||!plan||!draft)return;busy=true;start.disabled=true;validate.disabled=true;
@@ -1537,7 +1550,7 @@ async function openRestoreOptions(id){
         basic.hidden=settings.hidden=review.hidden=true;progress.hidden=false;progress.open=true;validate.hidden=start.hidden=true;
         const status=el("p","Queued",progress);const bar=el("progress",null,progress);const log=el("pre","",progress);
         const poll=async()=>{if(session!==restoreManagerSession)return;try{const result=await api("/api/backups");const j=(result.jobs||[]).find(x=>x.id===jobId);if(j){status.textContent=j.status+" · "+j.phase+" · "+(j.detail||j.error||"");if(Number.isFinite(j.units_done)&&j.units_total>0){bar.max=j.units_total;bar.value=j.units_done;}else bar.removeAttribute("value");log.textContent=(j.events||[]).map(e=>e.phase+" · "+e.detail).join("\n");if(backupTerminal(j)){bar.hidden=true;await loadBackupHistory();return;}}}catch(e){status.textContent="Status unavailable: "+e.message;}setTimeout(poll,2000);};poll();
-      }catch(e){error.textContent=e.message;validate.disabled=false;start.disabled=true;plan=null;}finally{busy=false;body.inert=false;close.disabled=false;}
+      }catch(e){invalidate();error.textContent="Restore not started: "+e.message;validate.disabled=false;}finally{busy=false;body.inert=false;close.disabled=false;}
     };
   }catch(e){error.textContent=e.message;}
 }
