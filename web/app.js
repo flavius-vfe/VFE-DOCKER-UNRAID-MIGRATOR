@@ -1082,12 +1082,12 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+'Origin: '+escapeHtml(items[0].server_name)+' · '+items.length+' version'+(items.length===1?'':'s')+'</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small><small class="restore-route">Origin: '+escapeHtml(v.server_name)+' → Restore to: '+escapeHtml(catalogStorageServer?.server_name||'Unknown')+' (current)</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="secondary backup-alternate" data-id="'+escapeHtml(v.id)+'">Restore as new</button><button class="danger backup-permanent-replace" data-id="'+escapeHtml(v.id)+'">Delete and replace</button><button class="secondary backup-replace" data-id="'+escapeHtml(v.id)+'">Replace container</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+'Origin: '+escapeHtml(items[0].server_name)+' · '+items.length+' version'+(items.length===1?'':'s')+'</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small><small class="restore-route">Origin: '+escapeHtml(v.server_name)+' → Restore to: '+escapeHtml(catalogStorageServer?.server_name||'Unknown')+' (current)</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
   qsa(".backup-group-restore").forEach(b=>b.onclick=()=>restoreBackupGroup(b.dataset.id));
   qsa(".backup-alternate").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,true));
   qsa(".backup-permanent-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true,true));
   qsa(".backup-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true));
-  qsa(".backup-restore").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id));
+  qsa(".backup-restore").forEach(b=>b.onclick=()=>openRestoreOptions(b.dataset.id));
   qsa(".backup-pin").forEach(b=>b.onclick=()=>{const v=catalogVersions.find(x=>x.id===b.dataset.id);if(v)backupCatalogAction(v.id,v.pinned?"unpin":"pin");});
   qsa(".backup-verify").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"verify"));
   qsa(".backup-delete").forEach(b=>b.onclick=()=>backupCatalogAction(b.dataset.id,"delete"));
@@ -1107,18 +1107,20 @@ async function backupCatalogAction(id,action){
 $("backupDiscover").onclick=loadBackupCatalog;
 $("backupSearch").oninput=renderBackupCatalog;
 
-async function restoreBackupVersion(id,alternate=false,replace=false,permanent=false){
+async function restoreBackupVersion(id,alternate=false,replace=false,permanent=false,networkChoice={}){
   const v=catalogVersions.find(x=>x.id===id);
   if(!v)return;
   const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
+  Object.assign(payload,networkChoice);
   if(replace)payload.replace_container=true;
   if(permanent)payload.permanent_replace=true;
   if(alternate){const name=prompt("New container name",v.container_name+"-recovered");if(!name)return;payload.alternate_name=name.trim();}
   try{
     let plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
-    if(plan.alternate){
+    if(plan.alternate||plan.network_selected){
       const options=await configureAlternateRestore(plan);
       if(!options)return;
+      if(!plan.alternate)delete options.alternate_storage;
       Object.assign(payload,options);
       plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
       if(!confirm("Create stopped container "+plan.container+"? New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
@@ -1248,7 +1250,7 @@ function configureAlternateRestore(plan){
       const input=add("Destination for "+source,target,"text");input.required=true;storage.push([source,input]);
     }
     const note=document.createElement("p");note.textContent="Optional host ports (all IPv4 interfaces). Leave blank to disable publication. Docker reservations are checked; other host services may still occupy a port.";form.append(note);
-    for(const key of plan.port_options||[]){
+    for(const key of (plan.network_selected&&plan.network_driver!=="bridge"?[]:plan.port_options||[])){
       const input=add("Host port for "+key,"","number");input.min="1";input.max="65535";input.step="1";ports.push([key,input]);
     }
     const submit=document.createElement("button");submit.type="submit";submit.className="primary";submit.textContent="Validate configuration";form.append(submit);
@@ -1259,4 +1261,31 @@ function configureAlternateRestore(plan){
     form.onsubmit=e=>{e.preventDefault();finish({alternate_storage:Object.fromEntries(storage.map(([k,v])=>[k,v.value.trim()])),alternate_ports:Object.fromEntries(ports.filter(([,v])=>v.value!=="").map(([k,v])=>[k,Number(v.value)]))});};
     document.body.append(d);d.showModal();
   });
+}
+
+async function openRestoreOptions(id){
+  const v=catalogVersions.find(x=>x.id===id);if(!v)return;
+  try{
+    const o=await api("/api/restores/options",{method:"POST",body:JSON.stringify({root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path})});
+    if(o.destination?.server_id!==catalogStorageServer?.server_id)throw Error("Destination changed; refresh history");
+    const d=document.createElement("dialog");d.className="restore-storage-dialog";
+    const heading=document.createElement("h3");heading.textContent="Restore "+v.container_name+" · "+v.server_name+" → "+o.destination.server_name;d.append(heading);
+    const note=document.createElement("p");note.textContent=(o.existing?"Destination container exists.":"Container name available.")+" Archived network: "+o.source_network;d.append(note);
+    const label=document.createElement("label");label.textContent="Destination network for new containers (automatic IP, no old static IP or aliases)";
+    const select=document.createElement("select");select.style.width="100%";
+    const opt=(value,text)=>{const e=document.createElement("option");e.value=value;e.textContent=text;select.append(e);};
+    opt("","Keep archived configuration (standard networks only)");
+    for(const n of o.networks||[])opt(n.id,n.name+" ("+n.driver+")");
+    if(o.network_selectable){label.append(select);d.append(label);const bridge=(o.networks||[]).find(n=>n.name==="bridge");if(bridge)select.value=bridge.id;}
+    const finish=()=>{d.close();d.remove();};
+    const add=(title,desc,action,danger=false)=>{const b=document.createElement("button");b.textContent=title;b.className=danger?"danger":"secondary";b.onclick=()=>{const n=o.network_selectable&&(o.networks||[]).find(x=>x.id===select.value);finish();action(n?{restore_network:n.name,restore_network_id:n.id}:{});};const p=document.createElement("p");p.textContent=desc;d.append(b,p);};
+    if(!o.dependent){
+      add(o.existing?"Restore existing":"Create and restore",o.existing?"Keep existing configuration.":"Create on selected network.",n=>restoreBackupVersion(id,false,false,false,o.existing?{}:n));
+      add("Restore as new","Separate name and data.",n=>restoreBackupVersion(id,true,false,false,n));
+      if(o.existing){add("Replace container","Preserve previous container and data; bridge only.",()=>restoreBackupVersion(id,false,true));add("Delete and replace","Permanent cleanup after creation; extra confirmation.",()=>restoreBackupVersion(id,false,true,true),true);}
+    }
+    if(o.group_count>1)add("Restore group","Complete supported dependency group.",()=>restoreBackupGroup(id));
+    add("Cancel","Leave destination unchanged.",()=>{});
+    d.addEventListener("cancel",e=>{e.preventDefault();finish();});document.body.append(d);d.showModal();
+  }catch(e){flash(e.message,"bad");}
 }

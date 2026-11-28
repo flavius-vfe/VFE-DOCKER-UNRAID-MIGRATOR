@@ -156,3 +156,7 @@ Alternate and replacement restores regenerate archived XML with the recovered na
 ### Explicit restore destination
 
 Backup history distinguishes backup origin from the server accessing the backup folder and executing restoration. Every restore method confirms the current server and submits its server ID; the backend rejects missing or mismatched IDs at start and worker preflight. Paired WebUI shortcuts open the destination agent, where available backups must be discovered separately. This does not transfer archives or launch remote restore jobs. New restore history records origin and destination; old records remain unchanged. Update both agents and refresh browser assets.
+
+### Context-aware recovery and network mapping
+
+Restore opens an inventory-aware method dialog. Missing destination containers do not offer replacement; groups are offered only when multiple catalog members exist. New standalone containers can explicitly select an existing local bridge, macvlan, ipvlan or none network with automatic addressing. Network identity is revalidated; old IP, aliases and published ports are not copied when mapping. Optional published ports are supported on bridge only. Containers remain stopped. Host conversion, static IP, multi-network recovery and custom network creation remain unsupported. Replacement eligibility is still validated by preflight. Review application networking before startup.

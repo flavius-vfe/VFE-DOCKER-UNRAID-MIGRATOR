@@ -328,3 +328,15 @@ class BackupTests(unittest.TestCase):
             for payload in ({},{"destination_server_id":"tower3"}):
                 with self.assertRaises(m.AppError):
                     m.confirm_backup_restore_destination(payload)
+
+    def test_restore_network_mapping_drops_old_ip_and_ports(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_network.return_value={"Name":"br0","Id":"new","Scope":"local","Driver":"macvlan"}
+        info={"HostConfig":{"NetworkMode":"old","PortBindings":{"80/tcp":[{"HostPort":"80"}]}},"NetworkSettings":{"Networks":{"old":{"IPAddress":"192.168.0.2"}}}}
+        m.apply_restore_network(info,{"restore_network":"br0","restore_network_id":"new"},client)
+        self.assertEqual(info["HostConfig"]["NetworkMode"],"br0")
+        self.assertEqual(info["HostConfig"]["PortBindings"],{})
+        self.assertEqual(info["NetworkSettings"]["Networks"],{})
+        with self.assertRaises(m.AppError):
+            m.apply_restore_network(info,{"restore_network":"br0","restore_network_id":"wrong"},client)
