@@ -1,0 +1,74 @@
+name: Release v0.0.2 (one-time)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v0.0.2.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  packages: write
+concurrency:
+  group: release-v0.0.2
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify fixed version and refuse existing release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fx 'APP_VERSION = "0.0.2"' app.py
+          grep -Fx 'ARG APP_VERSION=0.0.2' Dockerfile
+          grep -F ':0.0.2</Repository>' templates/my-vfe-docker-unraid-migrator.xml
+          grep -F '/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml</TemplateURL>' templates/my-vfe-docker-unraid-migrator.xml
+          if git ls-remote --exit-code --tags origin refs/tags/v0.0.2; then
+            echo 'Release tag already exists; refusing to overwrite it.' >&2
+            exit 1
+          else
+            result=$?
+            test "$result" -eq 2
+          fi
+      - name: Build stable release image
+        run: docker build --build-arg APP_VERSION=0.0.2 -t "$IMAGE" .
+      - name: Test stable release image
+        run: |
+          node --check web/app.js
+          python3 -c 'import xml.etree.ElementTree as E; E.parse("templates/my-vfe-docker-unraid-migrator.xml")'
+          docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python "$IMAGE" -m unittest discover -s /app/tests -v
+      - name: Scan stable image for vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          format: table
+          exit-code: '1'
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested stable image
+        run: docker push "$IMAGE"
+      - name: Verify registry manifest
+        run: docker manifest inspect "$IMAGE" >/dev/null
+      - name: Create official tag and GitHub release
+        run: gh release create v0.0.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "VFE Docker Unraid Migrator 0.0.2" --notes-file .github/release-notes-v0.0.2.md

@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/issues</Support>
   <Project>https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR</Project>
-  <Overview>VFE Docker Unraid Migrator 0.0.2. Bidirectionally migrates one Docker container and its persistent data between two paired Unraid servers on a trusted LAN. Includes seven image-handling modes and interactive conflict resolution. Install the same agent on both servers.</Overview>
+  <Overview>VFE Docker Unraid Migrator 0.0.2. Bidirectionally migrates one Docker container and its persistent data between two paired Unraid servers on a trusted LAN. Includes automatic image availability checks, transactional storage backups and interactive conflict resolution. Install the same agent on both servers.</Overview>
   <Category>Tools:Backup:</Category>
   <WebUI>http://[IP]:[PORT:8210]</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml</TemplateURL>

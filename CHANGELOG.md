@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.2 — Safety and stability (development)
+## 0.0.2 — Safety and stability
 
 - Single-file GitHub installation via `templates/my-vfe-docker-unraid-migrator.xml`; prebuilt public GHCR image pulled automatically by Unraid.
  
@@ -8,8 +8,14 @@
 - Refuse automatic source restart unless destination cleanup is confirmed; disable Docker restart policy during cutover and recovery.
 - Server-wide migration reservations, earlier image preparation, and health/restart stabilization.
 - Reject symlinked paths, broad storage roots, overlapping destinations, and nested mounts; isolate single-file transfers.
-- Protocol 7; upgrade both agents together.
+- Protocol 8; upgrade both agents together.
 - Tag-derived GHCR publishing, regression tests, and security scanning.
+- Three primary image methods with collapsed advanced options, live registry discovery and exact destination image matching.
+- Per-method green/red/amber availability indicators and explicit peer compatibility diagnostics.
+- Identical storage mappings transfer once, preserving selected container mount targets; Docker socket reconnection requires approval.
+- Detailed destination storage conflict checks in preflight and before backup.
+- VFE WebUI branding, favicon, and Unraid Docker icon metadata.
+- Status-specific history deletion with protection for active and recovery-required jobs. Deleting a completed record removes its automatic rollback entry point.
 
 ## 0.0.1 — Initial public release
 
