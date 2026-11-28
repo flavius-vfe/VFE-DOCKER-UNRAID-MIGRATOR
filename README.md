@@ -92,3 +92,7 @@ Local restore can recreate a missing standalone container with standard networki
 ### Named-volume restore preview
 
 Local restore supports existing standard Docker named volumes with the original volume name and mountpoint. A missing volume must be created manually first. Non-local/custom-driver, shared, changed or mounted volume storage is rejected. The original volume data is copied to a recovery snapshot before rsync replacement; the Docker volume directory itself is preserved. Container recreation uses the volume name instead of converting it into a host bind. Live recovery testing is still required.
+
+### Remote backup replication preview
+
+Select a paired destination in Backup. The local verified backup is always retained; the source resumes before remote copying. The remote root must already exist and be dedicated to backup storage. The destination uses a signed peer reservation, source-IP-restricted temporary rsync receiver, signed manifest digests and checksum verification before publishing dated versions. Browse the destination agent's Backup history to discover copies. Remote status is separate from local success. Unencrypted HTTP/rsync: trusted isolated LAN only. Remote scheduling, remote restore, retry of interrupted transfers, and cleanup of partial receive/send directories remain manual or unsupported. Update both agents to the same beta build before use.

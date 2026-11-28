@@ -93,3 +93,15 @@ class BackupTests(unittest.TestCase):
         client.inspect_volume.return_value={"Driver":"local","Mountpoint":"/different"}
         with self.assertRaises(m.AppError):
             m.validate_restore_volume(client,"demo","/var/lib/docker/volumes/demo/_data")
+
+    def test_remote_journal_rejects_traversal(self):
+        with self.assertRaises(m.AppError):
+            m.remote_backup_journal("../escape")
+    def test_remote_backup_reservation_blocks_other_operations(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m,"DATA_DIR",Path(tmp)):
+            import uuid
+            p=m.remote_backup_journal(str(uuid.uuid4()))
+            m.atomic_write_json(p,{"status":"receiving"})
+            self.assertTrue(m.active_destination_transaction())
+            m.atomic_write_json(p,{"status":"completed"})
+            self.assertFalse(m.remote_backup_active())

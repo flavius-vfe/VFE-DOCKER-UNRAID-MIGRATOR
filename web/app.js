@@ -972,6 +972,9 @@ $("existingImageReference").addEventListener("change", () => checkRegistryImages
 
 async function loadBackupContainers(){
   try{
+    $("backupDestination").innerHTML=state.servers.map(x=>'<option value="'+escapeHtml(x.server_id)+'">'+escapeHtml(x.server_name+(x.local?" (local)":""))+'</option>').join("");
+    $("backupDestination").value=localServer()?.server_id||"";
+    $("backupRemoteRow").hidden=true;
     const result=await api("/api/containers");
     $("backupContainers").innerHTML=(result.containers||[]).map(c=>'<label class="check-row"><input type="checkbox" class="backup-select" value="'+escapeHtml(c.id)+'"><span><strong>'+escapeHtml(c.name)+'</strong><small>'+escapeHtml(c.image)+' · '+escapeHtml(c.state)+'</small></span></label>').join("");
   }catch(e){flash(e.message,"bad");}
@@ -980,7 +983,7 @@ async function loadBackupHistory(){
   await loadBackupCatalog();
   try{
     const result=await api("/api/backups");
-    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml(j.archive_path||j.error||"")+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
+    $("backupHistory").innerHTML=(result.jobs||[]).map(j=>'<article class="job-card"><div><strong>'+escapeHtml((j.type==="restore"?"Restore · ":"Backup · ")+j.status)+'</strong><p>'+escapeHtml(j.phase)+' · '+escapeHtml(j.created_at)+'</p><small>'+escapeHtml((j.archive_path||j.error||"")+(j.remote_status?" · Remote: "+j.remote_status:"")+(j.remote_error?" · "+j.remote_error:""))+'</small></div></article>').join("")||'<p class="muted">No backups recorded.</p>';
   }catch(e){flash(e.message,"bad");}
 }
 $("backupRefresh").onclick=loadBackupHistory;
@@ -989,7 +992,10 @@ $("backupStart").onclick=async()=>{
   if(!ids.length){flash("Select containers first","bad");return;}
   if(!confirm("Stop selected containers temporarily and create a private backup archive?"))return;
   try{
-    await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:localServer()?.server_id})});
+    const destination=$("backupDestination").value;
+    const remote=destination!==localServer()?.server_id;
+    if(remote&&!confirm("Remote backup uses unencrypted LAN transfer. A verified local copy is retained. Continue on this trusted network?"))return;
+    await api("/api/backups/start",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value,exact_images:$("backupImages").checked,destination_server_id:destination,remote_path:$("backupRemotePath").value,remote_confirmed:remote})});
     $("backupCatalogRoot").value=$("backupPath").value;
     showView("backup-history");
   }catch(e){flash(e.message,"bad");}
@@ -1069,3 +1075,5 @@ $("scheduleCreate").onclick=async()=>{
     flash("Schedule created disabled. Enable when ready.");await loadSchedules();
   }catch(e){flash(e.message,"bad");}
 };
+
+$("backupDestination").onchange=()=>{$("backupRemoteRow").hidden=$("backupDestination").value===localServer()?.server_id;};

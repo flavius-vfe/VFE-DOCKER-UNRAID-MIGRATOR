@@ -3120,6 +3120,8 @@ def write_transaction(tx: dict[str, Any]) -> None:
 
 
 def active_destination_transaction() -> bool:
+    if remote_backup_active():
+        return True
     for path in (DATA_DIR / "transactions").glob("*/journal.json"):
         tx = json.loads(path.read_text(encoding="utf-8"))
         if tx["status"] not in {"committed", "aborted", "rolled_back"}:
@@ -3755,6 +3757,186 @@ def backup_retention(job,payload):
     job["retention_result"]=f"Removed {removed} old versions"+("; "+ "; ".join(warnings) if warnings else "")
 
 
+# ---------- remote backup replication ----------
+# Capture locally first, then transfer to an isolated receiver. The original
+# remains usable if the remote server is unavailable. Peer traffic is trusted LAN only.
+def remote_backup_journal(job_id):
+    try:
+        if str(uuid.UUID(job_id)) != job_id:
+            raise ValueError()
+    except (ValueError,TypeError,AttributeError):
+        raise AppError("Invalid remote backup job ID",400)
+    return DATA_DIR / "remote-backups" / (job_id+".json")
+
+
+def remote_backup_active():
+    for path in (DATA_DIR / "remote-backups").glob("*.json"):
+        if json.loads(path.read_text()).get("status") not in {"completed","aborted"}:
+            return True
+    return False
+
+
+def remote_backup_root(path):
+    if not isinstance(path,str) or not path.startswith("/mnt/"):
+        raise AppError("Remote backup requires a dedicated /mnt storage folder",400)
+    root=host_to_local(path)
+    if not root.is_dir():
+        raise AppError("Create the destination backup directory before transfer",409)
+    if any(part.startswith((".vfe-",".partial-")) for part in root.parts):
+        raise AppError("Protected storage path",409)
+    # A backup repository must not be inside a workload's storage.
+    client=DockerClient()
+    for c in client.containers():
+        info=client.inspect_container(c["Id"])
+        for m in info.get("Mounts",[]):
+            source=str(m.get("Source") or "")
+            if agent_inspect(info) and (source,m.get("Destination")) in {("/mnt","/host/mnt"),("/var/lib/docker/volumes","/host/var/lib/docker/volumes")}:
+                continue
+            if source.startswith("/") and paths_overlap(root,HOST_PREFIX/source.lstrip("/")):
+                raise AppError("Backup repository overlaps container storage: "+container_summary(c)["name"],409)
+    return root
+
+
+def remote_backup_endpoint(path,payload,peer_id,peer):
+    job_id=str(payload.get("job_id") or "")
+    journal=remote_backup_journal(job_id)
+    tx=json.loads(journal.read_text()) if journal.exists() else None
+    if tx and tx["peer_id"]!=peer_id:
+        raise AppError("Remote backup belongs to another peer",403)
+    if path=="/peer/backup/reserve":
+        if tx:
+            raise AppError("Remote backup ID already reserved",409)
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Destination is busy or requires recovery",409)
+        root=remote_backup_root(payload.get("root"))
+        server=backup_server_dir(root,{"server_id":peer_id,"server_name":str(peer.get("server_name") or peer_id)})
+        stage=safe_backup_child(server,".partial-remote-"+job_id)
+        stage.mkdir(mode=0o700)
+        tx={"job_id":job_id,"peer_id":peer_id,"status":"receiving","root":destination_host_path(root),"stage":destination_host_path(stage),"versions":[]}
+        atomic_write_json(journal,tx)
+        try:
+            return start_rsync_daemon_for_local_path(job_id,stage,str(peer.get("lan_ip") or ""))
+        except Exception:
+            tx["status"]="aborted"
+            atomic_write_json(journal,tx)
+            raise
+    if not tx:
+        if path=="/peer/backup/abort":
+            return {"ok":True,"status":"unknown"}
+        raise AppError("Remote backup is not reserved",409)
+    if tx["status"]=="completed":
+        return {"ok":True,"status":"completed","versions":tx["versions"]}
+    if path=="/peer/backup/abort":
+        stop_rsync_daemon(job_id)
+        # Do not discard partially published archives or permit another operation
+        # until an administrator has inspected the journal.
+        if tx["status"]=="publishing":
+            raise AppError("Partial publication requires manual recovery",409)
+        tx["status"]="aborted"
+        atomic_write_json(journal,tx)
+        return {"ok":True,"status":"aborted"}
+    if path!="/peer/backup/commit" or tx["status"]!="receiving":
+        raise AppError("Remote backup transaction is not receiving",409)
+    stop_rsync_daemon(job_id)
+    stage=host_to_local(tx["stage"])
+    server=stage.parent
+    expected=payload.get("versions")
+    if not isinstance(expected,list) or not 1<=len(expected)<=100:
+        raise AppError("Invalid remote backup inventory",400)
+    prepared=[]
+    names=set()
+    stamp=str(payload.get("stamp") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}",stamp):
+        raise AppError("Invalid backup version timestamp",400)
+    for item in expected:
+        component=backup_component(item["container_name"])
+        if component in names:
+            raise AppError("Duplicate backup folder",409)
+        names.add(component)
+        folder=safe_backup_child(stage,component)
+        m=verify_backup_folder(folder)
+        if m["server_id"]!=peer_id or m["group_id"]!=job_id or m["backup_id"]!=item["id"] or m["container_name"]!=item["container_name"]:
+            raise AppError("Remote archive identity mismatch",409)
+        # Manifest is bound to the signed request; data files are checked against it.
+        if backup_digest(folder/"manifest.json")!=item["manifest_sha256"]:
+            raise AppError("Remote manifest digest mismatch",409)
+        actual=set()
+        for file in folder.rglob("*"):
+            if file.is_symlink():
+                raise AppError("Unexpected link in received backup",409)
+            if file.is_file():
+                actual.add(str(file.relative_to(folder)))
+                os.chmod(file,0o600)
+            elif file.is_dir():
+                os.chmod(file,0o700)
+            else:
+                raise AppError("Unexpected special file in received backup",409)
+        if actual!={x["name"] for x in m["files"]}|{"manifest.json","checksums.sha256"}:
+            raise AppError("Unexpected received files",409)
+        os.chmod(folder,0o700)
+        parent=safe_backup_child(server,component)
+        parent.mkdir(mode=0o700,exist_ok=True)
+        final=safe_backup_child(parent,stamp)
+        if final.exists():
+            raise AppError("Remote backup version already exists",409)
+        prepared.append((folder,final,m))
+    if {x.name for x in stage.iterdir()}!=names:
+        raise AppError("Unexpected incoming backup folders",409)
+    group=safe_backup_child(server,"_backup_groups")
+    group.mkdir(mode=0o700,exist_ok=True)
+    group_file=safe_backup_child(group,stamp+".json")
+    if group_file.exists():
+        raise AppError("Remote backup group already exists",409)
+    tx["status"]="publishing"
+    atomic_write_json(journal,tx)
+    for folder,final,m in prepared:
+        folder.rename(final)
+        tx["versions"].append({"id":m["backup_id"],"container_name":m["container_name"],"server_name":m["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in m["files"])})
+        atomic_write_json(journal,tx)
+    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job_id,"created_at":utc_now(),"versions":tx["versions"]})
+    stage.rmdir()
+    tx["status"]="completed"
+    atomic_write_json(journal,tx)
+    return {"ok":True,"status":"completed","versions":tx["versions"]}
+
+
+def replicate_backup(job,payload,server_dir,stamp):
+    peer_id=payload["destination_server_id"]
+    peer=get_peer(peer_id)
+    # Dedicated staging folder contains only verified copies, not source appdata.
+    stage=server_dir/(".partial-send-"+job["id"])
+    stage.mkdir(mode=0o700)
+    expected=[]
+    try:
+        for v in job["versions"]:
+            folder=host_to_local(v["path"])
+            verify_backup_folder(folder)
+            target=stage/backup_component(v["container_name"])
+            copy_snapshot(folder,target)
+            expected.append({"id":v["id"],"container_name":v["container_name"],"manifest_sha256":backup_digest(target/"manifest.json")})
+        receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_path"]},timeout=60)
+        run_rsync_local_path(stage,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False)
+        result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":stamp,"versions":expected},timeout=TRANSFER_TIMEOUT)
+        if result.get("status")!="completed":
+            raise AppError("Remote backup publication not confirmed",409)
+        job["remote_versions"]=result["versions"]
+        job["remote_status"]="completed"
+        shutil.rmtree(stage)
+    except Exception as exc:
+        job["remote_status"]="unconfirmed"
+        job["remote_error"]=str(exc)
+        try:
+            result=signed_peer_json(peer_id,"/peer/backup/abort","POST",{"job_id":job["id"]},timeout=60)
+            if result.get("status")=="completed":
+                job["remote_status"]="completed"
+                job["remote_versions"]=result["versions"]
+            elif result.get("status")=="aborted":
+                job["remote_status"]="failed"
+        except Exception:
+            pass
+        # Local verified backup is retained in all cases.
+
+
 def backup_worker(job, payload):
     import fcntl
     lock = None
@@ -3846,6 +4028,10 @@ def backup_worker(job, payload):
         atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"]})
         stage.rmdir()
         job.update(phase="retention",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
+        if payload.get("destination_server_id")!=server["server_id"]:
+            job.update(phase="remote_transfer",remote_status="transferring")
+            backup_save(job)
+            replicate_backup(job,payload,server_dir,stamp)
         try:
             backup_retention(job,payload)
         except Exception as exc:
@@ -3871,7 +4057,11 @@ def start_backup(payload):
         if active_source_job() or active_destination_transaction() or backup_active():
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("destination_server_id") != load_state()["server_id"]:
-            raise AppError("Remote backup storage is not enabled in this foundation build",409)
+            get_peer(str(payload.get("destination_server_id") or ""))
+            if not isinstance(payload.get("remote_path"),str) or not payload["remote_path"].startswith("/mnt/"):
+                raise AppError("Select a remote backup storage folder",400)
+            if payload.get("remote_confirmed") is not True:
+                raise AppError("Remote backup requires trusted LAN confirmation",400)
         backup_plan(payload)
         job = {"id":str(uuid.uuid4()),"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
         backup_save(job)
@@ -4577,6 +4767,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
         job_id = str(payload.get("job_id") or "")
         peer_id = self.headers.get("X-Migrator-Peer", "")
+        if path in {"/peer/backup/reserve","/peer/backup/commit","/peer/backup/abort"}:
+            self._json(200,remote_backup_endpoint(path,payload,peer_id,peer))
+            return
         if path == "/peer/job/reserve":
             reserve_destination(job_id, peer_id)
             self._json(200, {"ok": True})
@@ -5016,6 +5209,11 @@ def initialize() -> None:
     stop_rsync_daemon()
     recover_interrupted_jobs()
     recover_backups()
+    for path in (DATA_DIR / "remote-backups").glob("*.json"):
+        tx=json.loads(path.read_text())
+        if tx.get("status")=="receiving":
+            tx["status"]="aborted"
+            atomic_write_json(path,tx)
 
 
 def main() -> None:
