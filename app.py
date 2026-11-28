@@ -3976,6 +3976,100 @@ def remote_backup_root(path, create=False):
     return root
 
 
+def existing_copy_spec(spec):
+    if not isinstance(spec,dict) or set(spec)!={"origin_id","origin_name","group_id","id","container_name","stamp","manifest_sha256"}:
+        raise AppError("Invalid existing backup identity",400)
+    if not all(isinstance(v,str) and v for v in spec.values()):
+        raise AppError("Invalid existing backup identity",400)
+    for key in ("origin_id","group_id","id"):
+        try:
+            if str(uuid.UUID(spec[key]))!=spec[key]:
+                raise ValueError()
+        except ValueError:
+            raise AppError("Invalid backup UUID",400)
+    if not re.fullmatch(r"[0-9a-f]{64}",spec["manifest_sha256"]) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}",spec["stamp"]):
+        raise AppError("Invalid backup stamp or digest",400)
+    return spec
+
+
+def select_existing_copy(payload):
+    versions=backup_catalog(str(payload.get("root") or ""))
+    matches=[v for v in versions if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+    if len(matches)!=1:
+        raise AppError("Select one existing backup version",404)
+    v=matches[0]
+    folder=host_to_local(v["path"])
+    m=verify_backup_folder(folder)
+    group=safe_backup_child(safe_backup_child(folder.parent.parent,"_backup_groups"),folder.name+".json")
+    if not group.is_file():
+        raise AppError("Complete backup group metadata required",409)
+    g=json.loads(group.read_text())
+    if g.get("group_id")!=m["group_id"] or [x.get("id") for x in g.get("versions",[])]!=[m["backup_id"]] or m.get("network_provider") or g.get("network_dependencies"):
+        raise AppError("Transfer of multi-container backup groups is not supported yet",409)
+    spec=existing_copy_spec({"origin_id":m["server_id"],"origin_name":m["server_name"],"group_id":m["group_id"],"id":m["backup_id"],"container_name":m["container_name"],"stamp":folder.name,"manifest_sha256":backup_digest(folder/"manifest.json")})
+    assert_no_nested_mounts(folder)
+    return folder,spec
+
+
+def existing_copy_worker(job,payload):
+    peer_id=payload["destination_server_id"]
+    reserved=False
+    try:
+        job["status"]="running"
+        backup_progress(job,"verifying","Verifying existing archive")
+        folder,spec=select_existing_copy(payload)
+        peer=get_peer(peer_id)
+        discovery=check_remote_restore_destination(payload)
+        if discovery["status"]!="missing":
+            raise AppError("Destination already contains a matching or conflicting backup",409)
+        pre=signed_peer_json(peer_id,"/peer/backup/preflight","POST",{"root":payload["remote_root"]},timeout=60)
+        size=sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+        if pre["free_bytes"]<size:
+            raise AppError("Insufficient remote backup storage",409)
+        backup_progress(job,"remote_transfer","Transferring existing backup")
+        reserved=True
+        receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_root"],"existing_copy":spec},timeout=60)
+        def progress(n,p):
+            backup_progress(job,"remote_transfer","Transferred "+str(n)+" bytes",min(100,max(0,p)),100)
+        # Send the version contents into a dedicated receiver component directory.
+        run_rsync_local_path(folder,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False,progress_callback=progress)
+        backup_progress(job,"remote_verify","Verifying destination archive")
+        result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":spec["stamp"],"versions":[{"id":spec["id"],"container_name":spec["container_name"],"manifest_sha256":spec["manifest_sha256"]}]},timeout=TRANSFER_TIMEOUT)
+        if result.get("status")!="completed":
+            raise AppError("Remote publication not confirmed",409)
+        job.update(status="completed",remote_status="completed",remote_versions=result["versions"])
+        backup_progress(job,"completed","Verified backup copied; original retained",100,100)
+    except Exception as exc:
+        job.update(status="failed",remote_status="unconfirmed" if reserved else "failed",error=str(exc))
+        if reserved:
+            try:
+                result=signed_peer_json(peer_id,"/peer/backup/abort","POST",{"job_id":job["id"]},timeout=60)
+                if result.get("status")=="completed":
+                    job.update(status="completed",remote_status="completed",remote_versions=result["versions"])
+                elif result.get("status")=="aborted":
+                    job["remote_status"]="failed"
+            except Exception:
+                pass
+        backup_progress(job,job["status"],"Remote copy "+job["status"]+"; original retained")
+
+
+def start_existing_copy(payload):
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Another operation is active or requires recovery",409)
+        if payload.get("remote_confirmed") is not True:
+            raise AppError("Confirm trusted LAN transfer",400)
+        peer_id=payload.get("destination_server_id")
+        if peer_id==load_state()["server_id"]:
+            raise AppError("Select a remote server",400)
+        get_peer(peer_id)
+        _,spec=select_existing_copy(payload)
+        job={"id":str(uuid.uuid4()),"type":"backup_copy","created_at":utc_now(),"status":"queued","phase":"queued","container_names":[spec["container_name"]],"runtime":[],"versions":[]}
+        backup_save(job)
+        threading.Thread(target=existing_copy_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
+        return job
+
+
 def remote_backup_endpoint(path,payload,peer_id,peer):
     if path=="/peer/backup/preflight":
         if active_source_job() or active_destination_transaction():
@@ -3995,13 +4089,22 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         if active_source_job() or active_destination_transaction():
             raise AppError("Destination is busy or requires recovery",409)
         root=remote_backup_root(payload.get("root"),create=True)
-        server=backup_server_dir(root,{"server_id":peer_id,"server_name":str(peer.get("server_name") or peer_id)})
+        spec=existing_copy_spec(payload["existing_copy"]) if "existing_copy" in payload else None
+        if spec and any(v["id"]==spec["id"] and v["server_id"]==spec["origin_id"] for v in backup_catalog(payload["root"])):
+            raise AppError("Destination backup already exists",409)
+        server=backup_server_dir(root,{"server_id":spec["origin_id"],"server_name":spec["origin_name"]} if spec else {"server_id":peer_id,"server_name":str(peer.get("server_name") or peer_id)})
         stage=safe_backup_child(server,".partial-remote-"+job_id)
         stage.mkdir(mode=0o700)
         tx={"job_id":job_id,"peer_id":peer_id,"status":"receiving","root":destination_host_path(root),"stage":destination_host_path(stage),"versions":[]}
+        if spec:
+            tx["existing_copy"]=spec
         atomic_write_json(journal,tx)
         try:
-            return start_rsync_daemon_for_local_path(job_id,stage,str(peer.get("lan_ip") or ""))
+            receive=stage
+            if spec:
+                receive=safe_backup_child(stage,backup_component(spec["container_name"]))
+                receive.mkdir(mode=0o700)
+            return start_rsync_daemon_for_local_path(job_id,receive,str(peer.get("lan_ip") or ""))
         except Exception:
             tx["status"]="aborted"
             atomic_write_json(journal,tx)
@@ -4035,6 +4138,9 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
     stamp=str(payload.get("stamp") or "")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{8}",stamp):
         raise AppError("Invalid backup version timestamp",400)
+    spec=tx.get("existing_copy")
+    if spec and (len(expected)!=1 or stamp!=spec["stamp"] or expected[0]!={"id":spec["id"],"container_name":spec["container_name"],"manifest_sha256":spec["manifest_sha256"]}):
+        raise AppError("Existing copy reservation differs from publication",409)
     for item in expected:
         component=backup_component(item["container_name"])
         if component in names:
@@ -4042,8 +4148,10 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         names.add(component)
         folder=safe_backup_child(stage,component)
         m=verify_backup_folder(folder)
-        if m["server_id"]!=peer_id or m["group_id"]!=job_id or m["backup_id"]!=item["id"] or m["container_name"]!=item["container_name"]:
+        if m["server_id"]!=(spec["origin_id"] if spec else peer_id) or m["group_id"]!=(spec["group_id"] if spec else job_id) or m["backup_id"]!=item["id"] or m["container_name"]!=item["container_name"]:
             raise AppError("Remote archive identity mismatch",409)
+        if spec and (m["server_name"]!=spec["origin_name"] or m.get("network_provider")):
+            raise AppError("Unsupported existing backup dependency or identity",409)
         # Manifest is bound to the signed request; data files are checked against it.
         if backup_digest(folder/"manifest.json")!=item["manifest_sha256"]:
             raise AppError("Remote manifest digest mismatch",409)
@@ -4080,7 +4188,7 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         folder.rename(final)
         tx["versions"].append({"id":m["backup_id"],"container_name":m["container_name"],"server_name":m["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in m["files"])})
         atomic_write_json(journal,tx)
-    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job_id,"created_at":utc_now(),"versions":tx["versions"],"network_dependencies":[{"container_id":m["container_id"],"provider_id":m["network_provider"]} for _,_,m in prepared if m.get("network_provider")]})
+    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":spec["group_id"] if spec else job_id,"created_at":utc_now(),"versions":tx["versions"],"network_dependencies":[{"container_id":m["container_id"],"provider_id":m["network_provider"]} for _,_,m in prepared if m.get("network_provider")]})
     stage.rmdir()
     tx["status"]="completed"
     atomic_write_json(journal,tx)
@@ -6070,6 +6178,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":schedule_action(payload)})
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
+            elif path == "/api/restores/remote-copy":
+                self._json(200,start_existing_copy(payload))
             elif path == "/api/restores/remote-discovery":
                 self._json(200,check_remote_restore_destination(payload))
             elif path == "/api/restores/options":
@@ -6165,7 +6275,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,remote_restore_discovery(payload))
             return
         if path in {"/peer/backup/preflight","/peer/backup/reserve","/peer/backup/commit","/peer/backup/abort"}:
-            self._json(200,remote_backup_endpoint(path,payload,peer_id,peer))
+            with MIGRATION_START_LOCK:
+                self._json(200,remote_backup_endpoint(path,payload,peer_id,peer))
             return
         if path == "/peer/job/reserve":
             reserve_destination(job_id, peer_id)

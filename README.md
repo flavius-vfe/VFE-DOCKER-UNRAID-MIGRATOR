@@ -202,3 +202,7 @@ Every restore comparison includes declared container service ports separately fr
 ### Centralized remote restore discovery (stage 1)
 
 The Restore Manager can check a selected backup against a paired server's backup folder using the existing signed peer protocol. Both copies must pass archive verification and their manifest bytes must match; ambiguous or missing copies are reported rather than selected automatically. Matching copies show destination name availability and supported existing networks. This is read-only, not full preflight or remote restore execution, and returns no environment values. Use the destination WebUI to finish recovery. Update both agents. Use trusted LAN connections: peer authentication does not encrypt HTTP traffic. Archive transfer and centralized execution remain future work.
+
+### Existing backup transfer (remote restore stage 2)
+
+A missing remote copy can be transferred from the Restore Manager after trusted LAN approval. The original verified archive remains unchanged, and its origin, backup ID, group ID and timestamp are preserved. The receiver uses the existing rsync staging and checksum publication protocol with an explicit existing-copy reservation. Only verified single-member groups with group metadata are supported; multi-container dependency groups are rejected. Destination conflicts are not overwritten. Live progress and operation history are available. This is archive copying only, not remote container recreation. HTTP/rsync transfer is not encrypted. Update both agents.

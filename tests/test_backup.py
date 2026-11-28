@@ -486,3 +486,12 @@ class BackupTests(unittest.TestCase):
     def test_remote_restore_discovery_rejects_non_backup_root(self):
         with self.assertRaises(m.AppError):
             m.remote_restore_discovery({"root":"/etc"})
+
+    def test_existing_copy_identity_rejects_unsafe_stamp(self):
+        import uuid
+        spec={k:str(uuid.uuid4()) for k in ("origin_id","group_id","id")}
+        spec.update(origin_name="Tower3",container_name="demo",stamp="../unsafe",manifest_sha256="a"*64)
+        with self.assertRaises(m.AppError):
+            m.existing_copy_spec(spec)
+        spec["stamp"]="2026-11-28_12-00-00_1234abcd"
+        self.assertEqual(m.existing_copy_spec(spec),spec)

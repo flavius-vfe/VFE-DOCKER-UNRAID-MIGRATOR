@@ -1407,6 +1407,15 @@ async function openRestoreOptions(id){
         remoteStatus.replaceChildren();
         const target=result.destination;
         el("p",target.server_name+" · "+({verified_copy:"Matching backup verified",missing:"Backup not found; transfer required",ambiguous:"Multiple matching copies; review remotely",different_manifest:"Backup manifest differs; do not assume equivalent"}[result.status]||"Unknown result"),remoteStatus);
+        if(result.status==="missing"){
+          const consent=field(remoteStatus,"Approve unencrypted archive transfer on trusted LAN (may include secrets)",false,"checkbox");
+          const send=el("button","Transfer verified backup",remoteStatus);send.className="primary";send.disabled=true;consent.onchange=()=>{send.disabled=!consent.checked;};
+          send.onclick=async()=>{send.disabled=true;remoteButton.disabled=true;try{
+            const job=await request("remote-copy",{...base,destination_server_id:target.server_id,remote_root:remoteRoot.value.trim(),remote_confirmed:consent.checked});
+            trackedBackupId=job.id;backupSeenActive.add(job.id);const status=el("p","Transfer queued",remoteStatus);
+            const poll=async()=>{if(session!==restoreManagerSession||rev!==remoteRevision)return;try{const jobs=await api("/api/backups");const item=(jobs.jobs||[]).find(x=>x.id===job.id);if(item){status.textContent=item.status+" · "+(item.detail||item.phase)+(item.units_total?" · "+item.units_done+"/"+item.units_total:"");if(backupTerminal(item)){remoteButton.disabled=false;return;}}}catch(e){status.textContent=e.message;}setTimeout(poll,2000);};poll();
+          }catch(e){el("p",e.message,remoteStatus);remoteButton.disabled=false;send.disabled=false;}};
+        }
         if(result.status==="verified_copy"){
           el("p",result.existing?"Original container name exists on destination.":"Original container name is available.",remoteStatus);
           el("p","Supported existing networks: "+(result.networks||[]).map(n=>n.name+" ("+n.driver+")").join(", "),remoteStatus);
