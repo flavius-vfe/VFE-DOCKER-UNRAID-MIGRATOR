@@ -321,3 +321,10 @@ class BackupTests(unittest.TestCase):
     def test_recovered_template_rejects_opaque_arguments(self):
         with self.assertRaises(m.AppError):
             m.recovered_unraid_xml("<Container><ExtraParams>--custom</ExtraParams></Container>",{},{"image":"demo:latest"},"new")
+
+    def test_restore_destination_is_explicit_and_local(self):
+        with patch.object(m,"public_server_info",return_value={"server_id":"tower4","server_name":"Tower4"}):
+            self.assertEqual(m.restore_destination({"destination_server_id":"tower4"})["destination_server_name"],"Tower4")
+            for payload in ({},{"destination_server_id":"tower3"}):
+                with self.assertRaises(m.AppError):
+                    m.restore_destination(payload)

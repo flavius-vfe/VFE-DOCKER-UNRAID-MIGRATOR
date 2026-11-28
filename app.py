@@ -4808,6 +4808,7 @@ def restore_worker(job,payload):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         job["status"]="running"
         backup_progress(job,"preflight","Validating backup and destination")
+        restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
         require_restore_storage_approval(payload,info,items)
         recreate=info.get("_restore_recreate",False)
@@ -5123,6 +5124,7 @@ def group_restore_worker(job,payload):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         job["status"]="running"
         backup_progress(job,"preflight","Verifying complete group")
+        restore_destination(payload)
         members=plan_group_restore(payload)
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
@@ -5192,16 +5194,24 @@ def group_restore_worker(job,payload):
             lock.close()
 
 
+def restore_destination(payload):
+    local=public_server_info()
+    if payload.get("destination_server_id")!=local["server_id"]:
+        raise AppError("Confirm this server as restore destination. Remote restores must be started from the destination WebUI.",409)
+    return {"destination_server_id":local["server_id"],"destination_server_name":local["server_name"]}
+
+
 def start_group_restore(payload):
     with MIGRATION_START_LOCK:
         if active_source_job() or active_destination_transaction():
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("confirmed") is not True:
             raise AppError("Group recovery requires explicit confirmation",400)
+        destination=restore_destination(payload)
         members=plan_group_restore(payload)
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
-        job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"container_names":[m["container_name"] for m,_,_,_ in members]}
+        job={**destination,"backup_origin_server_name":members[0][0]["server_name"],"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"container_names":[m["container_name"] for m,_,_,_ in members]}
         backup_save(job)
         threading.Thread(target=group_restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
@@ -5213,13 +5223,14 @@ def start_restore(payload):
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("confirmed") is not True:
             raise AppError("Restore requires explicit confirmation",400)
+        destination=restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
         require_restore_storage_approval(payload,info,items)
         if info.get("_restore_alternate") and payload.get("alternate_confirmed") is not True:
             raise AppError("Confirm alternate recovery",409)
         if info.get("_restore_cross_server") and payload.get("cross_server_confirmed") is not True:
             raise AppError("Cross-server recovery requires explicit approval",409)
-        job={"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
+        job={**destination,"backup_origin_server_name":version["server_name"],"id":str(uuid.uuid4()),"type":"restore","created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"restore_entries":[],"container_name":version["container_name"],"archive_path":version["path"]}
         backup_save(job)
         threading.Thread(target=restore_worker,args=(job,copy.deepcopy(payload)),daemon=True).start()
         return job
@@ -5370,7 +5381,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":load_schedules()})
             elif path == "/api/backups/catalog":
                 query=urllib.parse.parse_qs(parsed.query)
-                self._json(200,{"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
+                self._json(200,{"storage_server":public_server_info(),"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
             elif path == "/api/backups":
                 self._json(200, {"jobs": [j for j in backup_records() if not j.get("history_hidden")]})
             elif path == "/api/jobs":
@@ -5495,12 +5506,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/group-plan":
                 members=plan_group_restore(payload)
-                self._json(200,{"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
+                self._json(200,{"destination":public_server_info(),"origin_server_name":members[0][0]["server_name"],"containers":[m["container_name"] for m,_,_,_ in members],"runtime_dependencies":any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[]))})
             elif path == "/api/restores/group-start":
                 self._json(202,start_group_restore(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
+                self._json(200,{"destination":public_server_info(),"origin_server_name":version["server_name"],"container":info.get("_restore_target_name",version["container_name"]),"alternate":bool(info.get("_restore_alternate")),"replace_id":info.get("_restore_replace_id",""),"storage_map":info.get("_restore_storage_map",{}),"port_options":info.get("_restore_port_options",[]),"port_bindings":(info.get("HostConfig") or {}).get("PortBindings") or {},"existing_container_id":info.get("_restore_existing_id",""),"paths":[x["source"] for x in items],"existing_paths":[x["source"] for x in items if x["existed"] and not x.get("volume")],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/plan":

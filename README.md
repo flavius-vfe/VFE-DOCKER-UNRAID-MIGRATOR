@@ -152,3 +152,7 @@ Delete and replace requires REPLACE CONTAINER and DELETE PREVIOUS CONTAINER conf
 ### Recovered Unraid template preview
 
 Alternate and replacement restores regenerate archived XML with the recovered name, mount paths, selected port bindings and environment variables. Stale WebUI URLs, template update URLs and legacy mapping sections are cleared. Opaque custom arguments, complex port bindings or missing archived XML require manual review. New templates are installed only if the target is unused; existing templates are retained and a private candidate is written under agent /data/backup-jobs. Operation history reports the result. The XML repository remains the original tag (not an immutable guarantee); inspect the recovered configuration before using Unraid Edit/Apply. Not all Docker runtime options are expressible by the regenerated template. No autostart configuration is changed.
+
+### Explicit restore destination
+
+Backup history distinguishes backup origin from the server accessing the backup folder and executing restoration. Every restore method confirms the current server and submits its server ID; the backend rejects missing or mismatched IDs at start and worker preflight. Paired WebUI shortcuts open the destination agent, where available backups must be discovered separately. This does not transfer archives or launch remote restore jobs. New restore history records origin and destination; old records remain unchanged. Update both agents and refresh browser assets.

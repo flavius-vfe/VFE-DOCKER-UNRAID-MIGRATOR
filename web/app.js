@@ -988,9 +988,9 @@ function renderBackupOperations(jobs){
     const active=!backupTerminal(j), warning=j.status==="recovery_required"||(j.remote_status&&j.remote_status!=="completed"&&!active);
     const status=j.status==="completed"&&warning?"Local completed / remote "+j.remote_status:j.status;
     const units=Number.isFinite(j.units_done)&&Number.isFinite(j.units_total)&&j.units_total>0;
-    const title=(j.type==="restore"?"Restore":"Backup")+" · "+(j.container_name||(j.container_names||[]).join(", ")||"");
+    const title=(j.type==="restore"?"Restore":"Backup")+" · "+(j.container_name||(j.container_names||[]).join(", ")||"")+(j.type==="restore"&&j.destination_server_name?" → "+j.destination_server_name:"");
     const progress=active?(units?'<progress max="'+j.units_total+'" value="'+Math.max(0,Math.min(j.units_total,j.units_done))+'"></progress><small>'+escapeHtml(j.phase==="remote_transfer"?"Estimated transfer: "+j.units_done+"%":j.units_done+" / "+j.units_total+" items in phase")+'</small>':'<progress></progress><small>Working…</small>'):"";
-    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.template_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.deleted_original_paths||[]).map(p=>"Deleted original contents: "+p),...(j.cleanup_errors||[]),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small><details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
+    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.backup_origin_server_name?"Backup origin: "+j.backup_origin_server_name:"",j.destination_server_name?"Restore destination: "+j.destination_server_name:"",j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.template_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.deleted_original_paths||[]).map(p=>"Deleted original contents: "+p),...(j.cleanup_errors||[]),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small><details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
   }).join("")||'<p class="muted">No operation logs.</p>';
 }
 async function pollBackupOperations(){
@@ -1045,13 +1045,34 @@ $("backupStart").onclick=async()=>{
 };
 
 let catalogVersions=[];
+let catalogStorageServer=null;
 let catalogVerified=new Map();
 async function loadBackupCatalog(){
   try{
     const result=await api("/api/backups/catalog?root="+encodeURIComponent($("backupCatalogRoot").value.trim()));
+    catalogStorageServer=result.storage_server||null;
     catalogVersions=result.versions||[];
+    renderBackupDestination();
     renderBackupCatalog();
-  }catch(e){$("backupCatalog").textContent=e.message;}
+  }catch(e){catalogStorageServer=null;catalogVersions=[];renderBackupDestination();$("backupCatalog").textContent=e.message;}
+}
+function renderBackupDestination(){
+  const server=catalogStorageServer;
+  $("backupCurrentServer").textContent=server?server.server_name+" (current server)"+(server.lan_ip?" · "+server.lan_ip:""):"Destination not verified";
+  const peers=state.servers.filter(s=>!s.local&&s.connected);
+  const root=$("backupPeerLinks");root.replaceChildren();
+  for(const peer of peers){
+    if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(peer.lan_ip||"")||!Number.isInteger(Number(peer.web_port))||Number(peer.web_port)<1||Number(peer.web_port)>65535)continue;
+    const a=document.createElement("a");a.href="http://"+peer.lan_ip+":"+peer.web_port+"/";a.target="_blank";a.rel="noopener noreferrer";a.textContent="Open "+peer.server_name+" WebUI";root.append(a);
+  }
+}
+function confirmRestoreDestination(plan,v,method){
+  const target=plan.destination;
+  if(!target?.server_id||target.server_id!==catalogStorageServer?.server_id){
+    throw Error("Restore destination could not be verified. Refresh Backup history.");
+  }
+  const origin=plan.origin_server_name||v.server_name;
+  return confirm("RESTORE DESTINATION\n\nBackup origin: "+origin+"\nBackup accessed on: "+catalogStorageServer.server_name+"\nRestore to: "+target.server_name+(target.lan_ip?" ("+target.lan_ip+")":"")+" — CURRENT SERVER\nMethod: "+method+"\nBackup: "+new Date(v.created_at).toLocaleString()+"\n\nOnly the current server will be modified. To restore on a paired server, cancel and open its WebUI, then discover the backup there. Continue?");
 }
 function renderBackupCatalog(){
   const q=$("backupSearch").value.toLowerCase(), groups=new Map();
@@ -1061,7 +1082,7 @@ function renderBackupCatalog(){
     if(!groups.has(key))groups.set(key,[]);
     groups.get(key).push(v);
   }
-  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+escapeHtml(items[0].server_name)+' · '+items.length+' versions</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="secondary backup-alternate" data-id="'+escapeHtml(v.id)+'">Restore as new</button><button class="danger backup-permanent-replace" data-id="'+escapeHtml(v.id)+'">Delete and replace</button><button class="secondary backup-replace" data-id="'+escapeHtml(v.id)+'">Replace container</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+'Origin: '+escapeHtml(items[0].server_name)+' · '+items.length+' version'+(items.length===1?'':'s')+'</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small><small class="restore-route">Origin: '+escapeHtml(v.server_name)+' → Restore to: '+escapeHtml(catalogStorageServer?.server_name||'Unknown')+' (current)</small></div><div class="history-actions"><button class="secondary backup-group-restore" data-id="'+escapeHtml(v.id)+'">Restore group</button><button class="secondary backup-alternate" data-id="'+escapeHtml(v.id)+'">Restore as new</button><button class="danger backup-permanent-replace" data-id="'+escapeHtml(v.id)+'">Delete and replace</button><button class="secondary backup-replace" data-id="'+escapeHtml(v.id)+'">Replace container</button><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
   qsa(".backup-group-restore").forEach(b=>b.onclick=()=>restoreBackupGroup(b.dataset.id));
   qsa(".backup-alternate").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,true));
   qsa(".backup-permanent-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true,true));
@@ -1102,6 +1123,8 @@ async function restoreBackupVersion(id,alternate=false,replace=false,permanent=f
       plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
       if(!confirm("Create stopped container "+plan.container+"? New storage: "+plan.paths.join(", ")+" . Published ports: "+(Object.entries(payload.alternate_ports).map(([k,v])=>v+" → "+k).join(", ")||"none")+". Existing data remains untouched."))return;
     }
+    if(!confirmRestoreDestination(plan,v,permanent?"Delete and replace":replace?"Replace container":alternate?"Restore as new":"Restore"))return;
+    payload.destination_server_id=plan.destination.server_id;
     if(plan.replace_id){
       const phrase=prompt("Replace "+plan.container+" with archived configuration? The existing container will be stopped and renamed, its data preserved separately, and the replacement left stopped. The old container must never be started against the restored paths. Type REPLACE CONTAINER to approve.");
       if(phrase!=="REPLACE CONTAINER")return;
@@ -1166,6 +1189,8 @@ async function restoreBackupGroup(id){
   const payload={root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path};
   try{
     const plan=await api("/api/restores/group-plan",{method:"POST",body:JSON.stringify(payload)});
+    if(!confirmRestoreDestination(plan,v,"Restore group"))return;
+    payload.destination_server_id=plan.destination.server_id;
     if(!confirm("Recreate the complete group, stopped, in this order?\n"+plan.containers.join(" → ")+"\nAll names and storage must be unused. Disable Unraid autostart and fence the original group before starting manually."))return;
     if(plan.runtime_dependencies&&!confirm("Reconnect archived host runtime dependencies, including any Docker socket (host-level control) or read-only kernel modules?"))return;
     const job=await api("/api/restores/group-start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,runtime_confirmed:!!plan.runtime_dependencies})});

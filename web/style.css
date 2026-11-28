@@ -240,3 +240,5 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 .restore-storage-dialog{width:min(620px,92vw);background:#19212c;color:#f3f5f8;border:1px solid #394553;border-radius:12px;padding:20px}.restore-storage-dialog::backdrop{background:#000a}.restore-storage-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#f5c56b}.restore-storage-dialog button{width:100%;margin-top:8px}.restore-storage-dialog p{margin:8px 0 16px}
 
 .restore-storage-dialog form label{display:block;margin:12px 0;overflow-wrap:anywhere}.restore-storage-dialog form input{display:block;width:100%;margin-top:5px}.restore-storage-dialog{max-height:85vh;overflow:auto}
+
+.restore-destination-panel{border-left:4px solid #ff902e;margin-bottom:16px}.restore-destination-panel h3{margin:5px 0;color:#ffad5c}.restore-peer-links{display:flex;gap:12px;flex-wrap:wrap}.restore-peer-links a{color:#ffad5c;text-decoration:underline}.restore-route{color:#ffad5c!important;font-weight:600}
