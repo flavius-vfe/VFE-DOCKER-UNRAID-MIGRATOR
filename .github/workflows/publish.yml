@@ -37,7 +37,7 @@ jobs:
           node --check web/app.js
           docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION" -m unittest discover -s /app/tests -v
       - name: Scan release image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: image
           image-ref: ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:${{ steps.version.outputs.version }}
