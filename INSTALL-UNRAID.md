@@ -1,14 +1,14 @@
-# Install version 0.0.1 using Unraid Docker Web UI
+# Install version 0.0.2 using Unraid Docker Web UI
 
 ## Prerequisite
 
-The repository owner must first publish image `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.1` and set its GHCR package visibility to **public**. Until that image exists, Unraid cannot pull it.
+The repository owner must first publish image `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2` and set its GHCR package visibility to **public**. Until that image exists, Unraid cannot pull it.
 
 ## Option A — Add Container entirely in the Web UI
 
 Repeat on **both** Unraid servers:
 
-1. Open **Docker → Add Container**. Enter **Name** `vfe-docker-unraid-migrator`, **Repository** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.1`, **Network Type** `Host`, and WebUI `http://[IP]:[PORT:8210]` where supported.
+1. Open **Docker → Add Container**. Enter **Name** `vfe-docker-unraid-migrator`, **Repository** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2`, **Network Type** `Host`, and WebUI `http://[IP]:[PORT:8210]` where supported.
 2. Set **Extra Parameters** to `--restart=unless-stopped` if supported; leave Privileged **off**.
 3. Use **Add another Path, Port, Variable, Label or Device** to create the following **Path** mappings (host → container):
 
@@ -32,9 +32,15 @@ The project includes [`templates/vfe-docker-unraid-migrator.xml`](templates/vfe-
 ## Publishing the first image (repository owner)
 
 1. Upload this release's files to the `main` branch at `https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR`.
-2. In GitHub Actions, allow workflows to run; create and push tag **`v0.0.1`**. The `Publish Docker image` workflow builds and pushes image `:0.0.1` automatically. Manual workflow dispatch validates the build but deliberately does **not** publish.
-3. In GitHub **Packages**, make the GHCR package **public** so Unraid pulls anonymously. Check that `:0.0.1` is visible before installation.
+2. In GitHub Actions, allow workflows to run; create and push tag **`v0.0.2`**. The `Publish Docker image` workflow builds and pushes image `:0.0.2` automatically. Manual workflow dispatch validates the build but deliberately does **not** publish.
+3. In GitHub **Packages**, make the GHCR package **public** so Unraid pulls anonymously. Check that `:0.0.2` is visible before installation.
 
 ## Uninstall / protect data
 
 Removing this application container should **not** automatically remove the mapped host `/mnt/user/appdata/vfe-docker-unraid-migrator`. That directory contains private pairing secrets and session data: back it up securely or delete manually when no longer needed. Avoid sharing Docker logs containing host paths and network details.
+
+## Upgrade from 0.0.1
+
+Finish or recover all existing jobs before upgrading either server. Back up the agent appdata, stop both agents, change the image to `:0.0.2`, and start both agents. Do not mix protocol 6 and protocol 7 agents. Existing completed 0.0.1 jobs have no protocol-7 destination journal; do not use their old rollback button. Resolve them manually with verified backups and both container states checked.
+
+The source and replaced destination containers may remain installed with Docker restart policy disabled. Disable Unraid's independent autostart for these containers before migrating; never start them manually while the migrated instance is active. See RECOVERY.md.

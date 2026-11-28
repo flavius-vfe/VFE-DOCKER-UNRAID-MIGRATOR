@@ -285,7 +285,7 @@ async function loadJobs(render = true) {
 }
 
 function statusBadge(status) {
-  const css = status === "completed" ? "good" : status === "failed" ? "bad" : status === "rolled_back" ? "warn" : "neutral";
+  const css = status === "completed" ? "good" : ["failed", "recovery_required"].includes(status) ? "bad" : status === "rolled_back" ? "warn" : "neutral";
   return `<span class="badge ${css}">${escapeHtml(String(status || "unknown").replaceAll("_", " "))}</span>`;
 }
 
@@ -571,7 +571,7 @@ function renderPreflight() {
     <div><small>Image method</small><strong>${escapeHtml(imageModeLabels[state.plan.image_mode] || state.plan.image_mode)}</strong><small>${escapeHtml(state.plan.destination_image || state.plan.source_image || "")}</small></div>
     <div><small>Network / IP</small><strong>${escapeHtml(state.plan.network.mode)} ${escapeHtml(state.plan.network.ipv4_address || "automatic")}</strong></div>`;
   $("sourcePolicyText").textContent = state.plan.keep_source_container
-    ? "The source container will remain installed but stopped. Source appdata will be retained for rollback."
+    ? "The source container remains stopped with Docker auto-restart disabled. Source data is retained; rollback does not copy new destination writes back."
     : "The source container definition will be removed after validation, but its appdata and transferred files will still be retained.";
 }
 
@@ -747,7 +747,7 @@ async function refreshOpenJob() {
     $("jobLogs").scrollTop = $("jobLogs").scrollHeight;
     const rollback = job.status === "completed" && job.plan?.keep_source_container;
     $("rollbackButton").classList.toggle("hidden", !rollback);
-    if (["completed", "failed", "rolled_back"].includes(job.status)) {
+    if (["completed", "failed", "rolled_back", "recovery_required"].includes(job.status)) {
       clearInterval(state.jobTimer);
       state.jobTimer = null;
       await loadJobs(false);

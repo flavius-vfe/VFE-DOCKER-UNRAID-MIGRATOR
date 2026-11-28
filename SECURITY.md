@@ -8,3 +8,10 @@
 - Do not publish container logs, Unraid templates exported after passwords were entered, or diagnostic archives without reviewing them for secrets.
 - `.gitignore` and `.dockerignore` block common secret/state filenames, but cannot detect every custom secret. Review changes before every public push.
 - Report security problems privately to the repository owner rather than posting credentials or sensitive logs in public issues.
+
+## 0.0.2 transaction data
+
+- Destination backup copies and journals under `/data/transactions` may contain application credentials, database contents, and templates. Treat these like production backups; restrict access and never publish them.
+- The application rejects symlinked host path components and nested mounts and isolates single-file rsync targets. These checks do not sandbox a hostile local administrator or a compromised paired agent; Docker socket access remains host-equivalent. Do not alter filesystem mounts or run other writers during migrations.
+- HTTPS is supported for peer URLs via an externally configured trusted TLS proxy. Default HTTP and rsync daemon data remain unencrypted; a trusted isolated LAN or encrypted tunnel is still required.
+- The CI workflow scans the built image for high/critical vulnerabilities and scans the source tree for secrets. Review findings and update base images and packages before release.

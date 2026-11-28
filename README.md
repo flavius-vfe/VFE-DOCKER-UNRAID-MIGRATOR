@@ -1,6 +1,6 @@
 # VFE Docker Unraid Migrator
 
-**Initial public release: 0.0.1**
+**Version 0.0.2 — safety and stability**
 
 Move a Docker container and its persistent data between two paired Unraid servers over a trusted LAN. Install the same agent on **both** servers.
 
@@ -8,7 +8,7 @@ Move a Docker container and its persistent data between two paired Unraid server
 
 The image must first be published by the GitHub Actions workflow. Once public, go to **Unraid → Docker → Add Container** (enable Advanced View only if your Unraid version requires it). Enter the settings from [INSTALL-UNRAID.md](INSTALL-UNRAID.md), and click **Apply**. The image will download from GHCR automatically.
 
-**Repository/image:** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.1`
+**Repository/image:** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2`
 
 **Web UI:** `http://YOUR-UNRAID-IP:8210`
 
@@ -34,3 +34,12 @@ Do not expose the Web UI or transfer port directly to the internet. The Docker s
 - [Initial release changelog](CHANGELOG.md)
 
 License: MIT.
+
+## Safe migration in 0.0.2
+
+- One migration per participating server; reservations and backup journals survive agent restarts.
+- Destination images are prepared before the source is stopped. Existing destination files, named-volume contents and template XML are backed up before overwrite or replacement. Replaced destination containers are retained stopped under a `vfe-backup-<job-id>` name, with automatic restart disabled.
+- A successful cutover requires Docker health/readiness stabilization and a committed destination transaction. If cleanup or commit cannot be confirmed, the job becomes `recovery_required`; the source is not restarted automatically.
+- Upgrade **both agents** to protocol 7 before migrating. Read [RECOVERY.md](RECOVERY.md) before using replacement or rollback features.
+
+Release status: the 0.0.2 branch must pass CI and two-server integration tests before a release tag is published.

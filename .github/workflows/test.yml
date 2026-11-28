@@ -1,0 +1,41 @@
+name: Test and security scan
+on:
+  pull_request:
+  push:
+    branches: [main, 'development/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile app.py
+          node --check web/app.js
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('templates/vfe-docker-unraid-migrator.xml')"
+      - name: Build test image
+        run: docker build -t vfe-migrator:ci .
+      - name: Unit and local rsync integration tests
+        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: vfe-migrator:ci
+          scanners: vuln
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          format: table
+          severity: HIGH,CRITICAL
+          exit-code: '1'

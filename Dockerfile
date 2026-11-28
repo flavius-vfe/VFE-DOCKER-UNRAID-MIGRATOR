@@ -1,6 +1,6 @@
 FROM python:3.12-alpine
 
-ARG APP_VERSION=0.0.1
+ARG APP_VERSION=0.0.2
 LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.title="VFE Docker Unraid Migrator" \
@@ -26,11 +26,13 @@ ENV WEB_PORT=8210 \
     SESSION_HOURS=12 \
     STOP_TIMEOUT=30 \
     IMAGE_PULL_TIMEOUT=900 \
+    HEALTH_TIMEOUT=120 \
+    HEALTH_STABLE_SECONDS=15 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:${WEB_PORT}/healthz >/dev/null || exit 1
+  CMD wget -qO- http://127.0.0.2:${WEB_PORT}/healthz >/dev/null || exit 1
 
 CMD ["python", "/app/app.py"]
