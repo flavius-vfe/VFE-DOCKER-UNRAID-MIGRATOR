@@ -1,11 +1,12 @@
 # VFE Docker Unraid Manager
 
-Two independent editions for Unraid. Choose the product that fits your needs; the Backup & Migration Manager does **not** replace the original Migrator.
+Two independent stable product editions for Unraid. Choose the product that fits your needs; the Backup & Migration Manager does **not** replace the original Migrator.
 
 | | Migration Edition | Backup & Migration Edition |
 |---|---|---|
 | Product | VFE Docker Unraid Migrator | VFE Docker Backup & Migration Manager |
-| Stable release | **0.0.2 — available** | **0.0.3 — being prepared** |
+| Edition channel | **Stable** | **Stable** |
+| Stable version | **0.0.2 — available** | **0.0.3 — publishing; check release status** |
 | Current installable version | `0.0.2` | `0.0.3-beta.1` (testing) |
 | Docker migration and rollback | Yes | Yes |
 | Local/remote backups, schedules, retention | No | Yes |
@@ -22,21 +23,21 @@ ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2
 
 [Release v0.0.2](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases/tag/v0.0.2) · [Installation](INSTALL-UNRAID.md) · [Original documentation](docs/migration-edition.md) · [Unraid XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml)
 
-## Backup & Migration Edition — stable release in preparation
+## Backup & Migration Edition — stable
 
-The complete edition adds backup, recovery and migration capabilities. The current testing image is:
+The complete edition adds backup, recovery and migration capabilities. Its independent stable image tag is:
 
 ```
-ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3-beta.1
+ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3
 ```
 
-[Manager documentation](docs/manager-edition.md) · [Development source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/development/v0.0.3) · [Current testing XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/development/v0.0.3/templates/my-vfe-docker-unraid-migrator-v003-beta.xml)
+[Manager documentation](docs/manager-edition.md) · [Stable source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/release/backup-manager) · [Development source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/development/v0.0.3) · [Current testing XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/development/v0.0.3/templates/my-vfe-docker-unraid-migrator-v003-beta.xml)
 
-The planned stable tag is `0.0.3`; it is not advertised as installable until publication is verified. Existing 0.0.2 users do not need to change anything.
+Stable image publication is in progress. Check the [publishing workflow](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/actions/runs/46197727150) and [releases](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases) before installing. The existing `0.0.3-beta.1` development image remains available for testing. Existing 0.0.2 users do not need to change anything.
 
 ## Installation separation
 
-| Setting | Migration | Manager (current testing / planned stable) |
+| Setting | Migration | Manager (stable edition) |
 |---|---|---|
 | Container name | vfe-docker-unraid-migrator | vfe-docker-unraid-migrator-v003-beta |
 | WebUI | HTTP 8210 | HTTP 8230 |
