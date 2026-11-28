@@ -1,3 +1,7 @@
-# Manager 0.0.3 release candidate
+# Backup & Migration Edition 0.0.3 — Stable
 
-Independent edition. Do not tag until release review, CI, nested restore limitation review and live tests are accepted. Existing container name, appdata and ports are retained for migration from beta. The release workflow only publishes 0.0.3 on tag v0.0.3 and refuses existing manifests. No shared latest tag. HTTP/rsync trusted LAN only. This branch does not replace main or the existing 0.0.2 image.
+Independent stable edition; does not replace Migration Edition 0.0.2. Image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3`.
+
+Includes migration, local and remote backups, scheduling, retention, verified archives, unified restore configuration and standalone remote recovery. Matching nested bind paths supported for migration. HTTP/rsync on trusted LAN, no HTTPS requirement. Keep existing manager container name, ports 8230/8231 and appdata when upgrading. Stop other edition before operations; pair matching versions only.
+
+Known limits: nested backup restore blocked; Compose limited to stopped single-service data-only recovery; remote restore limited to new standalone containers with unused storage; legacy plugin import not implemented. Remote log deletion not implemented. Maintain independent backups; do not expose LAN services publicly.
