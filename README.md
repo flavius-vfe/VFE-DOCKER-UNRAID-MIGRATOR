@@ -2,18 +2,33 @@
 
 Two independent stable product editions for Unraid. Choose the product that fits your needs; the Backup & Migration Manager does **not** replace the original Migrator.
 
-| | Migration Edition | Backup & Migration Edition |
-|---|---|---|
-| Product | VFE Docker Unraid Migrator | VFE Docker Backup & Migration Manager |
-| Edition channel | **Stable** | **Stable** |
-| Stable version | **0.0.2 — available** | **0.0.3 — available** |
-| Current installable version | `0.0.2` | `0.0.3` |
-| Docker migration and rollback | Yes | Yes |
-| Local/remote backups, schedules, retention | No | Yes |
-| Restore and disaster recovery | No | Yes |
-| Centralized standalone remote restore | No | Yes |
-| Nested migration bind paths | No | Matching parent/child paths |
-| Compose | No | Limited stopped single-service data recovery |
+## Feature comparison
+
+| Functionality | Migration Edition | Backup & Migration Edition |
+|---|:---:|:---:|
+| Release version | `0.0.2` | `0.0.3` |
+| Release channel | **Stable** | **Stable** |
+| Docker migration | ✅ | ✅ |
+| Image transfer | ✅ | ✅ |
+| Server pairing | ✅ | ✅ |
+| Migration rollback | ✅ | ✅ |
+| Nested migration mappings | ❌ | ✅¹ |
+| Local backup | ❌ | ✅ |
+| Remote backup | ❌ | ✅ |
+| Scheduled backup | ❌ | ✅ |
+| Backup retention | ❌ | ✅ |
+| Backup integrity verification | ❌ | ✅ |
+| Container restoration | ❌ | ✅ |
+| Centralized remote restoration | ❌ | ✅² |
+| Disaster recovery | ❌ | ✅ |
+| Docker Compose data recovery | ❌ | Limited³ |
+| Free and open source | ✅ | ✅ |
+
+¹ Matching parent/child bind paths in migration; nested backup restoration remains unsupported.
+
+² Remote execution is limited to new standalone containers with unused storage.
+
+³ Stopped single-service Compose projects, matching local data-only recovery.
 
 ## Migration Edition — stable
 
@@ -44,7 +59,9 @@ Both stable images are published. Existing 0.0.2 users do not need to change any
 | rsync | 8211 | 8231 |
 | Appdata | /mnt/user/appdata/vfe-docker-unraid-migrator | /mnt/user/appdata/vfe-docker-unraid-migrator-v003-beta |
 
-The manager keeps its established name and appdata path initially to avoid losing existing pairings. Stop the other edition on participating hosts before operating either; separate appdata does not coordinate all operations. Pair matching editions and versions only. Both operate over trusted LAN HTTP/rsync without HTTPS requirements. Docker socket access is powerful; do not expose the WebUI or transfer ports publicly. Archive files may contain secrets.
+**Why does the stable Manager still have `-beta` in its container name and appdata?** These are historical installation identifiers, not the Docker image version. The published stable 0.0.3 template intentionally keeps them so existing beta installations can upgrade in place without switching to an empty configuration directory. Do not rename or delete the existing appdata folder just to remove the suffix. A clean naming transition requires a separately validated template and upgrade procedure.
+
+ Stop the other edition on participating hosts before operating either; separate appdata does not coordinate all operations. Pair matching editions and versions only. Both operate over trusted LAN HTTP/rsync without HTTPS requirements. Docker socket access is powerful; do not expose the WebUI or transfer ports publicly. Archive files may contain secrets.
 
 [Release and maintenance policy](docs/release-policy.md) · [Security](SECURITY.md) · [Issues](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/issues)
 
