@@ -258,3 +258,35 @@ class DeleteHistoryTests(unittest.TestCase):
                 with self.assertRaises(m.AppError):
                     m.delete_history_jobs("finished", ["../invalid"])
             self.assertEqual({p.stem for p in root.glob("*.json")}, {ids[x] for x in ("running","queued","recovery_required")})
+
+    def test_nested_bind_mapping_keeps_both_mounts_one_transfer(self):
+        from unittest.mock import MagicMock, patch
+        root="/mnt/user/appdata/pihole"
+        child={"type":"bind","source":root+"/dnsmasq","destination_path":root+"/dnsmasq","target":"/etc/dnsmasq.d"}
+        parent={"type":"bind","source":root,"destination_path":root,"target":"/etc/pihole"}
+        plan={"mounts":[child,parent],"destination_name":"demo"}
+        groups=m.storage_groups(plan)
+        self.assertEqual(len(groups),1)
+        self.assertEqual(groups[0],[parent,child])
+        client=MagicMock()
+        client.containers.return_value=[]
+        with patch.object(m,"DockerClient",return_value=client):
+            prepared=m.prepare_destination_storage(plan,transactional=True)
+            entries=m.inspect_destination_storage(plan,client,None)
+        self.assertEqual(len(entries),1)
+        self.assertEqual(len(prepared),2)
+        self.assertEqual([p["transfer_data"] for p in prepared],[True,False])
+        self.assertEqual(prepared[1]["destination_path"],root+"/dnsmasq")
+        self.assertEqual(prepared[1]["target"],"/etc/dnsmasq.d")
+
+    def test_nested_bind_rejects_different_relative_paths_and_policy(self):
+        root="/mnt/user/appdata/pihole"
+        parent={"type":"bind","source":root,"destination_path":root}
+        child={"type":"bind","source":root+"/other","destination_path":root+"/dnsmasq"}
+        with self.assertRaises(m.AppError):
+            m.storage_groups({"mounts":[parent,child]})
+        child["source"]=root+"/dnsmasq"
+        child["existing_policy"]="replace"
+        child["destructive_confirmed"]=True
+        with self.assertRaises(m.AppError):
+            m.storage_groups({"mounts":[parent,child]})

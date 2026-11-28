@@ -1261,7 +1261,41 @@ def storage_groups(plan):
                 if first.get(field, default) != mapping.get(field, default):
                     raise AppError(f"Conflicting mappings for {key[1]}: source and storage policy must match", 409)
         group.append(mapping)
-    return list(groups.values())
+    unique=list(groups.values())
+    # Collapse only matching directory ancestry on BOTH hosts. Keep every
+    # Docker mount, but snapshot and synchronize the outer directory once.
+    roots=[]
+    for group in sorted(unique,key=lambda g:len(Path(str(g[0].get("destination_path") or "")).parts)):
+        child=group[0]
+        parent=None
+        if child.get("type")=="bind":
+            dst=Path(validate_host_path(str(child["destination_path"])))
+            for candidate in roots:
+                outer=candidate[0]
+                if outer.get("type")!="bind":
+                    continue
+                base=Path(validate_host_path(str(outer["destination_path"])))
+                if dst==base or not dst.is_relative_to(base):
+                    continue
+                if not child.get("source") or not outer.get("source") or outer.get("is_file"):
+                    raise AppError("Nested bind mappings require a source directory",409)
+                src=Path(validate_host_path(str(child["source"])))
+                src_base=Path(validate_host_path(str(outer["source"])))
+                if src!=src_base/dst.relative_to(base):
+                    raise AppError("Nested destination paths must preserve the same source relative path",409)
+                for member in group:
+                    policy=member.get("existing_policy","error")
+                    if policy!="error" and (policy!=outer.get("existing_policy","error") or bool(member.get("destructive_confirmed"))!=bool(outer.get("destructive_confirmed"))):
+                        raise AppError("Nested mappings require one consistent storage policy on the parent",409)
+                if outer.get("existing_policy")=="skip":
+                    raise AppError("Nested bind parent cannot skip transfer",409)
+                parent=candidate
+                break
+        if parent is None:
+            roots.append(group)
+        else:
+            parent.extend(group)
+    return roots
 
 
 def agent_inspect(inspect):
@@ -1401,6 +1435,11 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     except AppError as exc:
         issues.append(conflict("shared_mapping", str(exc)))
         groups = []
+    for group in groups:
+        parent=group[0]
+        for child in group[1:]:
+            if child.get("type")=="bind" and child.get("destination_path")!=parent.get("destination_path"):
+                warnings.append(conflict("nested_bind",f"Nested mapping {child['destination_path']} is included in the parent transfer {parent['destination_path']}; both Docker mounts will be retained."))
     for mapping in plan.get("mounts") or []:
         if mapping.get("selected", True) and runtime_socket(mapping):
             try:
@@ -1694,7 +1733,7 @@ def prepare_destination_storage(plan: dict[str, Any], *, transactional: bool = F
     for group, primary in zip(storage_groups(plan), prepared):
         expanded.append(primary)
         for alias in group[1:]:
-            expanded.append({**primary, **alias, "destination_path": primary["destination_path"], "transfer_data": False})
+            expanded.append({**primary, **alias, "destination_path": alias["destination_path"] if alias.get("type")=="bind" else primary["destination_path"], "transfer_data": False})
     for mapping in plan.get("mounts") or []:
         if mapping.get("selected", True) and runtime_socket(mapping):
             check_runtime_socket(mapping)
@@ -2821,6 +2860,9 @@ def migration_worker(job_id: str) -> None:
             else:
                 local = host_to_local(str(mapping["source"]))
                 assert_no_nested_mounts(local)
+                if not (local.is_dir() or local.is_file()) or local.is_file()!=bool(mapping.get("is_file")):
+                    raise AppError("Source storage missing or file/directory type changed",409)
+        storage_groups(plan)
         if plan.get("image_mode") == "transfer":
             plan["source_image_id"] = str(source_inspect.get("Image") or "")
         source_was_running = bool((source_inspect.get("State") or {}).get("Running"))
@@ -2898,6 +2940,12 @@ def migration_worker(job_id: str) -> None:
             client.stop_container(source_id)
         if (client.inspect_container(source_id).get("State") or {}).get("Running"):
             raise AppError("Source is still running; refusing cutover", 409)
+        for mapping in plan.get("mounts") or []:
+            if mapping.get("selected",True) and not runtime_socket(mapping):
+                local=host_to_local(str(mapping["source"]))
+                assert_no_nested_mounts(local)
+                if not (local.is_dir() or local.is_file()) or local.is_file()!=bool(mapping.get("is_file")):
+                    raise AppError("Source storage changed before final sync",409)
         update_job(job_id, source_stopped=True)
 
         update_job(job_id, phase="final_sync", progress_percent=55)
@@ -3205,6 +3253,12 @@ def inspect_destination_storage(plan, client, existing):
             continue
         local = host_to_local(path)
         assert_no_nested_mounts(local)
+        for child in group[1:]:
+            if child.get("type")=="bind":
+                nested=host_to_local(str(child["destination_path"]))
+                assert_no_nested_mounts(nested)
+                if nested.exists() and (not (nested.is_file() or nested.is_dir()) or nested.is_file()!=bool(child.get("is_file"))):
+                    raise AppError("Nested destination file/directory type differs from source",409)
         if local.exists() and local.is_file() != bool(mapping.get("is_file")):
             raise AppError("Destination file/directory type differs from source", 409)
         if any(paths_overlap(local, other) for other in paths):
@@ -6659,6 +6713,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError("Container name differs from the reserved destination", 409)
             source_inspect = payload["source_inspect"]
             prepared_mounts = tx.get("prepared_mounts") or []
+            for mapping in prepared_mounts:
+                if mapping.get("type")=="bind" and not runtime_socket(mapping):
+                    local=host_to_local(str(mapping["destination_path"]))
+                    assert_no_nested_mounts(local)
+                    if not (local.is_dir() or local.is_file()) or local.is_file()!=bool(mapping.get("is_file")):
+                        raise AppError("Transferred bind path missing or wrong type: "+str(mapping["destination_path"]),409)
             ensure_destination_network(plan)
             create_payload = build_container_payload(source_inspect, plan, prepared_mounts)
             labels = create_payload.setdefault("Labels", {})
