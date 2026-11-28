@@ -242,18 +242,19 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ClearHistoryLogsTests(unittest.TestCase):
-    def test_only_terminal_logs_are_cleared(self):
+class DeleteHistoryTests(unittest.TestCase):
+    def test_status_specific_deletion_preserves_protected_jobs(self):
         import json
+        import uuid
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for status in ("completed", "failed", "rolled_back", "running", "queued", "recovery_required"):
-                (root / (status + ".json")).write_text(json.dumps({"id":status,"status":status,"logs":[{"message":"sample"}],"plan":{"keep_source_container":True}}))
+            ids = {status: str(uuid.uuid4()) for status in ("completed", "failed", "rolled_back", "running", "queued", "recovery_required")}
+            for status, job_id in ids.items():
+                (root / (job_id + ".json")).write_text(json.dumps({"id":job_id,"status":status,"logs":[{"message":"sample"}]}))
             with patch.object(m, "JOBS_DIR", root), patch.object(m, "JOB_THREADS", {}):
-                result = m.clear_migration_logs()
-            self.assertEqual(result["cleared_messages"], 3)
-            self.assertEqual(result["protected_jobs"], 3)
-            for status in ("completed", "failed", "rolled_back", "running", "queued", "recovery_required"):
-                job = json.loads((root / (status + ".json")).read_text())
-                self.assertEqual(job["plan"], {"keep_source_container":True})
-                self.assertEqual(len(job["logs"]), 0 if status in ("completed", "failed", "rolled_back") else 1)
+                self.assertEqual(m.delete_history_jobs("failed")["deleted"], [ids["failed"]])
+                self.assertEqual(m.delete_history_jobs("finished", [ids["completed"]])["deleted"], [ids["completed"]])
+                self.assertEqual(m.delete_history_jobs("finished")["deleted"], [ids["rolled_back"]])
+                with self.assertRaises(m.AppError):
+                    m.delete_history_jobs("finished", ["../invalid"])
+            self.assertEqual({p.stem for p in root.glob("*.json")}, {ids[x] for x in ("running","queued","recovery_required")})

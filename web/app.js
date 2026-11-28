@@ -373,9 +373,10 @@ function renderJobs() {
         <div class="progress-track"><div style="width:${Number(job.progress_percent || 0)}%"></div></div>
         <div class="job-meta"><span>${escapeHtml(job.phase)}</span><span>${escapeHtml(job.progress_percent || 0)}%</span><span>${escapeHtml(job.created_at || "")}</span></div>
       </div>
-      <button class="secondary job-open" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Details</button>
+      <div class="history-actions"><button class="secondary job-open" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Details</button>${["completed","rolled_back"].includes(job.status) ? `<button class="danger job-delete" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Delete</button>` : ""}</div>
     </article>`).join("");
   bindJobButtons();
+  qsa(".job-delete").forEach(button => button.onclick = () => deleteHistory("finished", button.dataset.job, button.dataset.source));
 }
 
 function bindJobButtons() {
@@ -864,18 +865,28 @@ qsa("[data-go]").forEach((button) => button.onclick = () => showView(button.data
 $("mobileMenu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
 $("refreshServers").onclick = loadServers;
 $("refreshJobs").onclick = () => loadJobs();
-$("clearHistoryLogs").onclick = async () => {
-  if (!confirm("Permanently clear stored migration log messages on this agent? Active and recovery-required jobs, history records and rollback data will be kept. To clear remote source logs, open the other agent and repeat.")) return;
-  const button = $("clearHistoryLogs");
-  button.disabled = true;
-  button.textContent = "Clearing…";
+async function deleteHistory(category, jobId=null, sourceId=null) {
+  const localId = localServer()?.server_id;
+  const finished = category === "finished";
+  const warning = finished ? " Delete completed or rolled-back history permanently? Automatic rollback from deleted completed records will no longer be available. Containers, files and transaction backups will not be removed." : " Delete all failed migration records and their logs? Active and recovery-required jobs will be kept.";
+  if (!confirm(warning.trim())) return;
+  if (jobId && sourceId !== localId) {
+    flash("Open the source server's WebUI to delete this stored migration record.", "bad");
+    return;
+  }
+  const buttons = [$("clearHistoryLogs"), $("deleteFinishedHistory"), ...qsa(".job-delete")];
+  buttons.forEach(button=>button.disabled=true);
   try {
-    const result = await api("/api/jobs/clear-logs", {method:"POST", body:"{}"});
-    flash("Cleared "+result.cleared_messages+" log messages from "+result.cleared_jobs+" jobs. Protected jobs: "+result.protected_jobs+".");
+    const result = await api("/api/jobs/delete-history", {method:"POST",body:JSON.stringify({category, ...(jobId ? {job_ids:[jobId]} : {})})});
+    const deleted = new Set(result.deleted || []);
+    localStorage.setItem("unraidMigratorJobRefs", JSON.stringify(jobRefs().filter(ref=>ref.source_server_id!==localId || !deleted.has(ref.job_id))));
+    flash("Deleted "+deleted.size+" migration record(s) on this server. Other servers retain their records.");
     await loadJobs();
   } catch(error) { flash(error.message,"bad"); }
-  finally { button.disabled = false; button.textContent = "Clear all logs"; }
-};
+  finally { buttons.forEach(button=>button.disabled=false); }
+}
+$("clearHistoryLogs").onclick = () => deleteHistory("failed");
+$("deleteFinishedHistory").onclick = () => deleteHistory("finished");
 
 $("generatePairCode").onclick = async () => {
   try {

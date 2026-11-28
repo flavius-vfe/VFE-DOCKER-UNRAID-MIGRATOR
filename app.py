@@ -2305,30 +2305,36 @@ def job_log(job_id: str, message: str) -> None:
     LOG.info("job=%s %s", job_id, message)
 
 
-def clear_migration_logs(job_ids=None):
-    """Clear terminal job log messages, retaining rollback and recovery metadata."""
-    cleared = 0
-    messages = 0
-    protected = 0
-    allowed = {"completed", "failed", "rolled_back"}
+def delete_history_jobs(category, job_ids=None):
+    """Remove selected terminal records; never touch containers or transaction journals."""
+    allowed = {"failed"} if category == "failed" else {"completed", "rolled_back"} if category == "finished" else set()
+    if not allowed:
+        raise AppError("Invalid history category", 400)
+    if job_ids is not None:
+        if not isinstance(job_ids, list) or len(job_ids) > 100:
+            raise AppError("Invalid job selection", 400)
+        for job_id in job_ids:
+            try:
+                if str(uuid.UUID(job_id)) != job_id:
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError):
+                raise AppError("Invalid job ID", 400)
+    deleted = []
+    protected = []
     with MIGRATION_START_LOCK, JOBS_LOCK:
         paths = list(JOBS_DIR.glob("*.json")) if job_ids is None else [job_path(job_id) for job_id in job_ids]
         for path in paths:
-            if not path.is_file():
+            if not path.is_file() or path.is_symlink():
                 continue
             job = json.loads(path.read_text(encoding="utf-8"))
-            thread = JOB_THREADS.get(job.get("id"))
+            job_id = job.get("id")
+            thread = JOB_THREADS.get(job_id)
             if job.get("status") not in allowed or (thread and thread.is_alive()):
-                protected += 1
+                protected.append(job_id)
                 continue
-            count = len(job.get("logs") or [])
-            if count:
-                job["logs"] = []
-                job["logs_cleared_at"] = utc_now()
-                atomic_write_json(path, job)
-                messages += count
-                cleared += 1
-    return {"cleared_jobs": cleared, "cleared_messages": messages, "protected_jobs": protected}
+            path.unlink()
+            deleted.append(job_id)
+    return {"deleted": deleted, "protected": protected}
 
 
 def list_jobs() -> list[dict[str, Any]]:
@@ -3574,8 +3580,10 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
+            elif path == "/api/jobs/delete-history":
+                self._json(200, delete_history_jobs(payload.get("category"), payload.get("job_ids")))
             elif path == "/api/jobs/clear-logs":
-                self._json(200, clear_migration_logs())
+                raise AppError("Use the new status-specific history deletion controls", 409)
             elif path == "/api/image/check":
                 self._json(200, check_images_on_servers(payload))
             elif path == "/api/preflight":

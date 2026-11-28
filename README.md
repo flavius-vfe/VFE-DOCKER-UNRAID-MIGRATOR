@@ -60,3 +60,7 @@ Image check troubleshooting: available methods are green, missing references red
 ### Branding and history logs
 
 The supplied VFE shield SVG and 64-pixel PNG are bundled in the WebUI. Migration history includes **Clear all logs**, which permanently clears stored messages for terminal jobs on the current agent while preserving job/rollback metadata and protecting active and recovery-required jobs. Repeat on the other server to clear its logs. Docker daemon stdout logs and transaction journals are not deleted.
+
+### Migration history deletion and Unraid Docker icon
+
+Delete failed log removes failed job records and logs. Delete completed / rolled back removes those terminal records; individual Delete is also available. Deleting completed records disables their automatic rollback from history. No container, appdata or destination transaction backup is removed. Active and recovery-required jobs remain protected. Delete on the source server that stores the record. For an existing Unraid container, edit it in Advanced View and set Icon URL to https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png then Apply; an image update alone may not replace the existing template or icon cache. The Docker image and both templates now include the icon metadata.

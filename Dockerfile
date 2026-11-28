@@ -5,7 +5,8 @@ LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.title="VFE Docker Unraid Migrator" \
       org.opencontainers.image.description="Move one Docker container and its persistent data between two paired Unraid servers" \
-      org.opencontainers.image.version="${APP_VERSION}"
+      org.opencontainers.image.version="${APP_VERSION}" \
+      net.unraid.docker.icon="https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png"
 
 RUN apk upgrade --no-cache \
     && apk add --no-cache rsync docker-cli ca-certificates coreutils acl attr tzdata 'krb5-libs>=1.22.3-r0' \
