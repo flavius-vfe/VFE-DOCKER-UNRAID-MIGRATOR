@@ -324,7 +324,7 @@ class BackupTests(unittest.TestCase):
 
     def test_restore_destination_is_explicit_and_local(self):
         with patch.object(m,"public_server_info",return_value={"server_id":"tower4","server_name":"Tower4"}):
-            self.assertEqual(m.restore_destination({"destination_server_id":"tower4"})["destination_server_name"],"Tower4")
+            self.assertEqual(m.confirm_backup_restore_destination({"destination_server_id":"tower4"})["destination_server_name"],"Tower4")
             for payload in ({},{"destination_server_id":"tower3"}):
                 with self.assertRaises(m.AppError):
-                    m.restore_destination(payload)
+                    m.confirm_backup_restore_destination(payload)

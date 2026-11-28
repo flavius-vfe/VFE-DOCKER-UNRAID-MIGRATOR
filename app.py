@@ -4808,7 +4808,7 @@ def restore_worker(job,payload):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         job["status"]="running"
         backup_progress(job,"preflight","Validating backup and destination")
-        restore_destination(payload)
+        confirm_backup_restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
         require_restore_storage_approval(payload,info,items)
         recreate=info.get("_restore_recreate",False)
@@ -5124,7 +5124,7 @@ def group_restore_worker(job,payload):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         job["status"]="running"
         backup_progress(job,"preflight","Verifying complete group")
-        restore_destination(payload)
+        confirm_backup_restore_destination(payload)
         members=plan_group_restore(payload)
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
@@ -5194,7 +5194,7 @@ def group_restore_worker(job,payload):
             lock.close()
 
 
-def restore_destination(payload):
+def confirm_backup_restore_destination(payload):
     local=public_server_info()
     if payload.get("destination_server_id")!=local["server_id"]:
         raise AppError("Confirm this server as restore destination. Remote restores must be started from the destination WebUI.",409)
@@ -5207,7 +5207,7 @@ def start_group_restore(payload):
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("confirmed") is not True:
             raise AppError("Group recovery requires explicit confirmation",400)
-        destination=restore_destination(payload)
+        destination=confirm_backup_restore_destination(payload)
         members=plan_group_restore(payload)
         if any(backup_runtime_dependency(mount) for _,_,info,_ in members for mount in info.get("Mounts",[])) and payload.get("runtime_confirmed") is not True:
             raise AppError("Confirm host runtime dependencies",409)
@@ -5223,7 +5223,7 @@ def start_restore(payload):
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("confirmed") is not True:
             raise AppError("Restore requires explicit confirmation",400)
-        destination=restore_destination(payload)
+        destination=confirm_backup_restore_destination(payload)
         version,folder,info,items=restore_plan(payload)
         require_restore_storage_approval(payload,info,items)
         if info.get("_restore_alternate") and payload.get("alternate_confirmed") is not True:
