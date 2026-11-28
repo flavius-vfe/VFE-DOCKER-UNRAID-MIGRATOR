@@ -69,3 +69,12 @@ class BackupTests(unittest.TestCase):
         with patch.object(m,"backup_pins",return_value={"protected"}):
             with self.assertRaises(m.AppError):
                 m.delete_backup_version({"id":"protected"})
+
+    def test_recreate_payload_fences_restart_and_preserves_socket(self):
+        image="sha256:"+"a"*64
+        info={"Config":{"Env":["A=B"]},"HostConfig":{"NetworkMode":"bridge","RestartPolicy":{"Name":"always"}},"Mounts":[{"Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","Type":"bind","RW":True}]}
+        result=m.recreate_payload(info,{"image_id":image},"job")
+        self.assertEqual(result["Image"],image)
+        self.assertEqual(result["HostConfig"]["RestartPolicy"]["Name"],"no")
+        self.assertIn("/var/run/docker.sock:/var/run/docker.sock:rw",result["HostConfig"]["Binds"])
+        self.assertEqual(result["Labels"]["vfe.restore.job"],"job")

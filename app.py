@@ -3880,6 +3880,77 @@ def start_backup(payload):
 
 
 # Local in-place restore: existing container and matching bind mounts only.
+def validate_recreate_config(info, manifest, folder, client):
+    name=manifest["container_name"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",name) or str(info.get("Name","")).lstrip("/")!=name:
+        raise AppError("Invalid archived container name",409)
+    image=manifest.get("image_id","")
+    if not IMAGE_ID_RE.fullmatch(image) or info.get("Image")!=image:
+        raise AppError("Invalid archived image ID",409)
+    host=info.get("HostConfig") or {}
+    if host.get("NetworkMode","bridge") not in {"bridge","default","host","none"} or len((info.get("NetworkSettings") or {}).get("Networks") or {})>1:
+        raise AppError("Only standard single-network containers can be recreated in this beta",409)
+    if host.get("VolumesFrom") or host.get("Links") or host.get("AutoRemove") or host.get("Mounts") or host.get("Devices") or host.get("DeviceRequests"):
+        raise AppError("Archived container uses unsupported runtime dependencies",409)
+    archived={(m["source"],m["target"]) for m in manifest["mounts"] if m["type"]=="bind"}
+    for mount in info.get("Mounts",[]):
+        source=mount.get("Source")
+        target=mount.get("Destination")
+        if source=="/var/run/docker.sock" and mount.get("Type")=="bind":
+            continue
+        if mount.get("Type")!="bind" or (source,target) not in archived:
+            raise AppError("Archived mount is not covered by backup",409)
+    if not client.inspect_image(image) and not manifest.get("image_archive"):
+        ref=manifest.get("image")
+        if not ref or registry_image_status(ref).get("status")!="available":
+            raise AppError("Exact image missing and no reachable registry reference or image archive",409)
+    template=safe_backup_child(folder,"my-"+backup_component(name)+".xml")
+    if template.exists():
+        root=ET.parse(template).getroot()
+        if root.tag!="Container" or root.findtext("Name")!=name:
+            raise AppError("Invalid archived Unraid template",409)
+    return True
+
+
+def recreate_image(client,manifest,folder):
+    image=manifest["image_id"]
+    if client.inspect_image(image):
+        return image
+    if manifest.get("image_archive"):
+        archive=folder
+        for part in Path(manifest["image_archive"]).parts:
+            archive=safe_backup_child(archive,part)
+        subprocess.run(["docker","image","load","-i",str(archive)],check=True,timeout=TRANSFER_TIMEOUT)
+    else:
+        ref=validate_explicit_image_reference(manifest["image"])
+        if ref.startswith("-"):
+            raise AppError("Invalid image reference",400)
+        subprocess.run(["docker","image","pull",ref],check=True,timeout=IMAGE_PULL_TIMEOUT)
+    if not client.inspect_image(image):
+        raise AppError("Registry or archive did not provide the original image ID; refusing different image",409)
+    return image
+
+
+def recreate_payload(info,manifest,job_id):
+    config=info.get("Config") or {}
+    allowed={"User","Env","Cmd","Entrypoint","WorkingDir","ExposedPorts","Labels","Healthcheck","StopSignal","StopTimeout","Tty","OpenStdin","StdinOnce","AttachStdin","AttachStdout","AttachStderr","Domainname","Shell"}
+    result={k:copy.deepcopy(v) for k,v in config.items() if k in allowed and v is not None}
+    result["Image"]=manifest["image_id"]
+    result["Labels"]={**(result.get("Labels") or {}),"vfe.restore.job":job_id}
+    host=sanitize_host_config(info.get("HostConfig") or {})
+    host["RestartPolicy"]={"Name":"no","MaximumRetryCount":0}
+    host["AutoRemove"]=False
+    host["Binds"]=[]
+    for m in info.get("Mounts",[]):
+        source,target=m["Source"],m["Destination"]
+        if ":" in source or ":" in target:
+            raise AppError("Unsupported colon in bind path",409)
+        mode=m.get("Mode") or ("rw" if m.get("RW",True) else "ro")
+        host["Binds"].append(source+":"+target+":"+mode)
+    result["HostConfig"]=host
+    return result
+
+
 def restore_plan(payload):
     matches = [v for v in backup_catalog(str(payload.get("root") or "")) if v["id"] == payload.get("id") and v["path"] == payload.get("path")]
     if len(matches) != 1:
@@ -3890,11 +3961,13 @@ def restore_plan(payload):
     if manifest["server_id"] != load_state()["server_id"]:
         raise AppError("This beta restores only to the original source server",409)
     existing = find_container_by_name(manifest["container_name"])
-    if not existing:
-        raise AppError("Original container is missing; recreation is not supported in this beta",409)
-    cid = existing["Id"]
     client = DockerClient()
-    info = client.inspect_container(cid)
+    recreate = not existing
+    cid = existing["Id"] if existing else ""
+    info = client.inspect_container(cid) if existing else json.loads(safe_backup_child(folder,"container.json").read_text())
+    info["_restore_recreate"] = recreate
+    if recreate:
+        validate_recreate_config(info, manifest, folder, client)
     if is_self_container(cid) or agent_inspect(info):
         raise AppError("Cannot restore the agent",409)
     if info.get("Image") != manifest.get("image_id"):
@@ -3912,12 +3985,12 @@ def restore_plan(payload):
             continue
         seen.add(source)
         local=host_to_local(source)
-        if not local.is_dir() or local.is_symlink() or os.path.ismount(local):
+        if (local.exists() and not local.is_dir()) or (not local.exists() and not recreate) or local.is_symlink() or os.path.ismount(local):
             raise AppError("Restore requires an existing ordinary directory: "+source,409)
         assert_no_nested_mounts(local)
         if paths_overlap(local,folder) or any(paths_overlap(local,host_to_local(x["source"])) for x in items):
             raise AppError("Overlapping restore storage",409)
-        items.append({"source":source,"archive":m["archive"]})
+        items.append({"source":source,"archive":m["archive"],"existed":local.exists()})
     if not items:
         raise AppError("No restorable bind mounts",409)
     for other in client.containers():
@@ -3978,6 +4051,18 @@ def restore_runtime(job):
 
 def rollback_restore_job(job):
     client=DockerClient()
+    if job.get("recreate") and job.get("create_pending"):
+        found=find_container_by_name(job["container_name"])
+        if found:
+            cid=found["Id"]
+            info=client.inspect_container(cid)
+            if ((info.get("Config") or {}).get("Labels") or {}).get("vfe.restore.job")!=job["id"]:
+                raise AppError("Cannot establish ownership of recreated container",409)
+            client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
+            if (info.get("State") or {}).get("Running"): client.stop_container(cid)
+            if (client.inspect_container(cid).get("State") or {}).get("Running"): raise AppError("Cannot stop recreated container",409)
+            client.remove_container(cid)
+        job["runtime"]=[]
     if job.get("runtime"):
         cid=job["runtime"][0]["id"]
         client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
@@ -3999,8 +4084,16 @@ def rollback_restore_job(job):
                     raise AppError("Rollback displacement already exists",409)
                 local.rename(displaced)
             original.rename(local)
+        elif not item.get("existed",True):
+            if item.get("installing") and local.exists():
+                displaced=local.parent/(".vfe-restore-failed-"+job["id"]+"-"+item["index"])
+                if displaced.exists(): raise AppError("Rollback displacement already exists",409)
+                local.rename(displaced)
         elif not local.exists():
             raise AppError("Original restore storage is missing",409)
+    if job.get("new_template"):
+        target=destination_template_path(job["container_name"])
+        if str(target)==job["new_template"] and target.exists(): target.unlink()
     restore_runtime(job)
 
 
@@ -4011,8 +4104,15 @@ def restore_worker(job,payload):
         lock=open("/host/var/lock/backup-unraid.lock","a")
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         version,folder,info,items=restore_plan(payload)
-        cid=info["Id"]
-        job.update(status="running",phase="staging",restore_entries=[],runtime=[])
+        recreate=info.get("_restore_recreate",False)
+        manifest=verify_backup_folder(folder)
+        cid=info["Id"] if not recreate else ""
+        client=DockerClient()
+        if recreate:
+            if any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])) and payload.get("socket_confirmed") is not True:
+                raise AppError("Docker socket reconnection requires explicit approval",409)
+            recreate_image(client,manifest,folder)
+        job.update(status="running",phase="staging",restore_entries=[],runtime=[],recreate=recreate,container_name=manifest["container_name"])
         backup_save(job)
         for i,item in enumerate(items):
             local=host_to_local(item["source"])
@@ -4021,32 +4121,57 @@ def restore_worker(job,payload):
             original=local.parent/(".vfe-restore-original-"+token)
             if stage.exists() or original.exists():
                 raise AppError("Restore staging collision",409)
+            local.parent.mkdir(parents=True,exist_ok=True)
             stage.mkdir(mode=0o700)
-            job["restore_entries"].append({"source":item["source"],"stage":stage.name,"original":original.name,"index":str(i)})
+            job["restore_entries"].append({"source":item["source"],"stage":stage.name,"original":original.name,"index":str(i),"existed":item["existed"],"installing":False})
             backup_save(job)
             archive=folder
             for part in Path(item["archive"]).parts:
                 archive=safe_backup_child(archive,part)
             extract_restore_archive(archive,stage,local.name)
         job["phase"]="stopping"
-        job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
-        backup_save(job)
-        client=DockerClient()
-        client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
-        if job["runtime"][0]["running"]:
-            client.stop_container(cid)
-        if (client.inspect_container(cid).get("State") or {}).get("Running"):
-            raise AppError("Restore target did not stop",409)
+        if not recreate:
+            job["runtime"]=[{"id":cid,"running":bool((info.get("State") or {}).get("Running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
+            backup_save(job)
+            client.set_restart_policy(cid,{"Name":"no","MaximumRetryCount":0})
+            if job["runtime"][0]["running"]:
+                client.stop_container(cid)
+            if (client.inspect_container(cid).get("State") or {}).get("Running"):
+                raise AppError("Restore target did not stop",409)
+        elif find_container_by_name(manifest["container_name"]):
+            raise AppError("Container name became occupied",409)
         job["phase"]="restoring"
         backup_save(job)
         for entry in job["restore_entries"]:
             local=host_to_local(entry["source"])
             assert_no_nested_mounts(local)
-            local.rename(local.parent/entry["original"])
+            if local.exists()!=entry["existed"]:
+                raise AppError("Restore path changed during staging",409)
+            entry["installing"]=True
+            backup_save(job)
+            if local.exists():
+                local.rename(local.parent/entry["original"])
             (local.parent/entry["stage"]/local.name).rename(local)
+        if recreate:
+            job["phase"]="recreating"
+            job["create_pending"]=True
+            backup_save(job)
+            cid=client.create_container(manifest["container_name"],recreate_payload(info,manifest,job["id"]))
+            job["created_container"]=cid
+            job["runtime"]=[{"id":cid,"running":bool(manifest.get("running")),"restart":(info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}}]
+            backup_save(job)
         job["phase"]="validating"
         backup_save(job)
         restore_runtime(job)
+        if recreate:
+            template=safe_backup_child(folder,"my-"+backup_component(manifest["container_name"])+".xml")
+            target=destination_template_path(manifest["container_name"])
+            if template.exists() and not target.exists():
+                job["new_template"]=str(target)
+                backup_save(job)
+                save_unraid_template(manifest["container_name"],template.read_text())
+            elif template.exists():
+                job["template_note"]="Existing Unraid template retained"
         job.update(status="completed",phase="completed",runtime=[])
     except Exception as exc:
         try:
@@ -4343,7 +4468,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/plan":
                 version,folder,info,items=restore_plan(payload)
-                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running"))})
+                self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
             elif path == "/api/backups/start":

@@ -84,3 +84,7 @@ Backup history now supports restoring existing same-image containers on the orig
 ### Backup automation preview
 
 Local daily, weekly and monthly UTC schedules are persisted in appdata. New profiles start disabled, use selected container IDs and skip busy/missed slots without replay. Schedule deletion preserves archives. Per-profile retention only removes verified older single-container versions produced by that same profile after a newer version has completed archive verification and runtime recovery. Manual backups and multi-container groups are not automatically pruned. Pin/unpin protects individual versions from deletion in this agent; pins are stored in appdata, not portable across agents. Stop other backup/migration agents before enabling schedules. Custom cron, hooks, remote schedules and dependency groups remain future work.
+
+### Missing container recovery preview
+
+Local restore can recreate a missing standalone container with standard networking, ordinary bind directories, archived configuration and exact image identity. It reuses an installed image, loads an archived image, or pulls the configured registry reference only if the exact image ID is recovered. Explicit approval is required to reconnect a Docker socket. Existing templates are retained, missing templates restored from verified XML where present. Named volumes, custom networks, Compose, VPN dependencies and remote restore are still excluded. Test with disposable workloads only.
