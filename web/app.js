@@ -990,8 +990,9 @@ $("backupRefresh").onclick=loadBackupHistory;
 $("backupStart").onclick=async()=>{
   const ids=qsa(".backup-select:checked").map(x=>x.value);
   if(!ids.length){flash("Select containers first","bad");return;}
-  if(!confirm("Stop selected containers temporarily and create a private backup archive?"))return;
   try{
+    const plan=await api("/api/backups/plan",{method:"POST",body:JSON.stringify({container_ids:ids,path:$("backupPath").value})});
+    if(!confirm("Create verified backup?\nStop order: "+plan.stop_order.join(" → ")+"\nRecovery order: "+plan.start_order.join(" → ")+"\nOnly containers originally running will be restarted."))return;
     const destination=$("backupDestination").value;
     const remote=destination!==localServer()?.server_id;
     if(remote&&!confirm("Remote backup uses unencrypted LAN transfer. A verified local copy is retained. Continue on this trusted network?"))return;

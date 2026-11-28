@@ -141,3 +141,19 @@ class BackupTests(unittest.TestCase):
             result=m.remote_backup_endpoint("/peer/backup/abort",{"job_id":job},"peer",{})
             self.assertEqual(result["status"],"aborted")
             self.assertTrue(m.remote_backup_journal(job).is_file())
+
+    def test_vpn_dependency_order_requires_complete_group(self):
+        provider={"Id":"a"*64,"Name":"/gluetun","State":{"Running":True},"HostConfig":{"NetworkMode":"bridge"}}
+        dependent={"Id":"b"*64,"Name":"/client","State":{"Running":True},"HostConfig":{"NetworkMode":"container:"+provider["Id"]}}
+        order,edges=m.backup_dependency_order([dependent,provider],{provider["Id"],dependent["Id"]})
+        self.assertEqual(order,[provider["Id"],dependent["Id"]])
+        self.assertEqual(edges[dependent["Id"]],provider["Id"])
+        with self.assertRaises(m.AppError):
+            m.backup_dependency_order([dependent,provider],{provider["Id"]})
+        with self.assertRaises(m.AppError):
+            m.backup_dependency_order([dependent,provider],{dependent["Id"]})
+    def test_vpn_dependency_cycle_rejected(self):
+        a={"Id":"a"*64,"Name":"/a","HostConfig":{"NetworkMode":"container:b"}}
+        b={"Id":"b"*64,"Name":"/b","HostConfig":{"NetworkMode":"container:a"}}
+        with self.assertRaises(m.AppError):
+            m.backup_dependency_order([a,b],{a["Id"],b["Id"]})

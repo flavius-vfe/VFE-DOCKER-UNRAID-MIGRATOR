@@ -3395,6 +3395,49 @@ def validate_backup_runtime_dependency(dependency):
             raise AppError("Destination Docker socket is unavailable",409)
 
 
+def backup_dependency_order(inventory, selected):
+    by_id = {info["Id"]: info for info in inventory}
+    selected = set(selected)
+    edges = {}
+    for cid, info in by_id.items():
+        mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
+        if not mode.startswith("container:"):
+            continue
+        ref = mode.split(":",1)[1].lstrip("/")
+        matches = [key for key, candidate in by_id.items() if ref and (key==ref or key.startswith(ref) or str(candidate.get("Name") or "").lstrip("/")==ref)]
+        if len(matches)!=1:
+            if cid in selected:
+                raise AppError("Cannot resolve network provider for "+str(info.get("Name")),409)
+            continue
+        edges[cid]=matches[0]
+    def name(cid):
+        return str(by_id[cid].get("Name") or cid).lstrip("/")
+    for child,provider in edges.items():
+        if (child in selected)!=(provider in selected):
+            raise AppError("Select the complete VPN network group: "+name(child)+" depends on "+name(provider),409)
+        if child in selected and (by_id[child].get("State") or {}).get("Running") and not (by_id[provider].get("State") or {}).get("Running"):
+            raise AppError("Running dependent has a stopped provider: "+name(child),409)
+    ordered=[]
+    visiting=set()
+    visited=set()
+    def visit(cid):
+        if cid in visiting:
+            raise AppError("Circular Docker network dependency",409)
+        if cid in visited:
+            return
+        visiting.add(cid)
+        if cid in edges:
+            visit(edges[cid])
+        visiting.remove(cid)
+        visited.add(cid)
+        ordered.append(cid)
+    for cid in sorted(selected):
+        if cid not in by_id:
+            raise AppError("Selected container no longer exists",409)
+        visit(cid)
+    return ordered,{cid:edges[cid] for cid in selected if cid in edges}
+
+
 def backup_plan(payload):
     client = DockerClient()
     ids = payload.get("container_ids")
@@ -3409,17 +3452,33 @@ def backup_plan(payload):
     if root.is_relative_to(DATA_DIR.resolve()):
         raise AppError("Backup destination cannot be inside agent state", 409)
     plans = []
-    selected = set(ids)
+    selected_info = []
     for cid in ids:
+        if not isinstance(cid,str) or not CONTAINER_ID_RE.fullmatch(cid):
+            raise AppError("Invalid container ID",400)
+        selected_info.append(client.inspect_container(cid))
+    selected = {info["Id"] for info in selected_info}
+    if len(selected)!=len(ids):
+        raise AppError("Duplicate selected container identity",400)
+    inventory = {info["Id"]:info for info in selected_info}
+    for other in client.containers():
+        cid=other["Id"]
+        if cid not in inventory:
+            inventory[cid]=client.inspect_container(cid)
+    ordered, dependencies = backup_dependency_order(list(inventory.values()),selected)
+    for cid in ordered:
         if not isinstance(cid, str) or not CONTAINER_ID_RE.fullmatch(cid):
             raise AppError("Invalid container ID", 400)
-        info = client.inspect_container(cid)
+        info = inventory[cid]
         if is_self_container(cid) or agent_inspect(info):
             raise AppError("Cannot back up a migration agent as a workload", 409)
         mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
         labels = (info.get("Config") or {}).get("Labels") or {}
-        if mode.startswith("container:") or labels.get("com.docker.compose.project"):
-            raise AppError("VPN namespace and Compose dependency groups are not supported by this backup beta", 409)
+        if labels.get("com.docker.compose.project"):
+            raise AppError("Compose dependency groups are not supported by this backup beta", 409)
+        host=info.get("HostConfig") or {}
+        if host.get("AutoRemove") or host.get("Links") or host.get("VolumesFrom"):
+            raise AppError("Unsupported automatic removal or legacy container dependency",409)
         name = str(info.get("Name") or cid).lstrip("/")
         items = []
         runtime_dependencies = []
@@ -3444,7 +3503,7 @@ def backup_plan(payload):
                 if not volume or volume.get("Driver") != "local" or volume.get("Options"):
                     raise AppError("Nonstandard Docker volume is not supported", 409)
             items.append({"source": source, "target": mount.get("Destination"), "type": mount.get("Type"), "volume": mount.get("Name"), "mode": mount.get("Mode")})
-        plans.append({"id": cid, "name": name, "mounts": items, "runtime_dependencies":runtime_dependencies, "inspect": info, "running": bool((info.get("State") or {}).get("Running")), "restart": (info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}})
+        plans.append({"id": cid, "name": name, "mounts": items, "runtime_dependencies":runtime_dependencies, "network_provider":dependencies.get(cid), "inspect": info, "running": bool((info.get("State") or {}).get("Running")), "restart": (info.get("HostConfig") or {}).get("RestartPolicy") or {"Name":"no"}})
     for other in client.containers():
         cid = other.get("Id")
         if cid in selected:
@@ -3476,15 +3535,27 @@ def backup_digest(path):
 def backup_recover_runtime(job):
     client = DockerClient()
     errors = []
+    failed=set()
     for entry in job.get("runtime", []):
         try:
             cid = entry["id"]
-            client.set_restart_policy(cid, entry["restart"])
+            provider=entry.get("network_provider")
+            if provider and (provider in failed or (entry["running"] and not (client.inspect_container(provider).get("State") or {}).get("Running"))):
+                raise AppError("Network provider did not recover; dependent remains fenced",409)
             if entry["running"]:
-                client.start_container(cid)
                 if not (client.inspect_container(cid).get("State") or {}).get("Running"):
-                    raise AppError("Container did not restart", 500)
+                    client.start_container(cid)
+                deadline=time.monotonic()+HEALTH_TIMEOUT
+                while time.monotonic()<deadline:
+                    state=client.inspect_container(cid).get("State") or {}
+                    if state.get("Running") and (state.get("Health") or {}).get("Status") in {None,"healthy"}:
+                        break
+                    time.sleep(2)
+                else:
+                    raise AppError("Container did not recover healthy",500)
+            client.set_restart_policy(cid, entry["restart"])
         except Exception as exc:
+            failed.add(entry["id"])
             errors.append(f"{entry['id']}: {exc}")
     return errors
 
@@ -3938,7 +4009,7 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         folder.rename(final)
         tx["versions"].append({"id":m["backup_id"],"container_name":m["container_name"],"server_name":m["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in m["files"])})
         atomic_write_json(journal,tx)
-    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job_id,"created_at":utc_now(),"versions":tx["versions"]})
+    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job_id,"created_at":utc_now(),"versions":tx["versions"],"network_dependencies":[{"container_id":m["container_id"],"provider_id":m["network_provider"]} for _,_,m in prepared if m.get("network_provider")]})
     stage.rmdir()
     tx["status"]="completed"
     atomic_write_json(journal,tx)
@@ -3999,9 +4070,9 @@ def backup_worker(job, payload):
         job.update(status="running", phase="stopping", runtime=[], source_server=server["server_name"], backup_root=destination_host_path(root), versions=[])
         backup_save(job)
         client = DockerClient()
-        for p in plans:
-            job["runtime"].append({k:p[k] for k in ("id","running","restart")})
-            backup_save(job)
+        job["runtime"]=[{k:p[k] for k in ("id","running","restart","network_provider")} for p in plans]
+        backup_save(job)
+        for p in reversed(plans):
             client.set_restart_policy(p["id"], {"Name":"no","MaximumRetryCount":0})
             if p["running"]:
                 client.stop_container(p["id"])
@@ -4018,7 +4089,7 @@ def backup_worker(job, payload):
             name, xml = find_saved_template(p["name"])
             if xml:
                 (folder / ("my-" + component + ".xml")).write_text(xml, encoding="utf-8")
-            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"runtime_dependencies":p.get("runtime_dependencies",[]),"files":[]}
+            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"runtime_dependencies":p.get("runtime_dependencies",[]),"network_provider":p.get("network_provider"),"files":[]}
             seen = {}
             for m in p["mounts"]:
                 source = m["source"]
@@ -4070,7 +4141,7 @@ def backup_worker(job, payload):
             folder.rename(final)
             job["versions"].append({"id":manifest["backup_id"],"container_name":manifest["container_name"],"server_name":server["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in manifest["files"])})
             backup_save(job)
-        atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"]})
+        atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"],"network_dependencies":[{"container_id":p["id"],"provider_id":p["network_provider"]} for p in plans if p["network_provider"]]})
         stage.rmdir()
         job.update(phase="retention",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
         if payload.get("destination_server_id")!=server["server_id"]:
@@ -4775,6 +4846,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"container":version["container_name"],"paths":[x["source"] for x in items],"running":bool((info.get("State") or {}).get("Running")),"recreate":bool(info.get("_restore_recreate")),"cross_server":bool(info.get("_restore_cross_server")),"socket":any(m.get("Source")=="/var/run/docker.sock" for m in info.get("Mounts",[])),"modules":any((backup_runtime_dependency(m) or {}).get("kind")=="kernel_modules" for m in info.get("Mounts",[]))})
             elif path == "/api/restores/start":
                 self._json(202,start_restore(payload))
+            elif path == "/api/backups/plan":
+                root,plans=backup_plan(payload)
+                self._json(200,{"start_order":[p["name"] for p in plans],"stop_order":[p["name"] for p in reversed(plans)],"dependencies":[{"container":p["name"],"provider":next(q["name"] for q in plans if q["id"]==p["network_provider"])} for p in plans if p["network_provider"]]})
             elif path == "/api/backups/start":
                 self._json(202, start_backup(payload))
             elif path == "/api/image/check":
