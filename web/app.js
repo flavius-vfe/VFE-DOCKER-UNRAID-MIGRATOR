@@ -65,6 +65,7 @@ function selectedImageMode() {
 }
 
 function setImageMode(mode) {
+  if (["pull_latest","pull_stable","pull_source","pull_custom"].includes(mode)) $("advancedImageOptions").open = true;
   const radio = document.querySelector(`input[name="imageMode"][value="${mode}"]`);
   if (radio) radio.checked = true;
   updateImageModeUI();
@@ -92,24 +93,85 @@ function updateImageModeUI() {
   $("imageModeHint").textContent = hints[mode] || "";
 }
 
-async function loadDestinationImages() {
-  const destinationId = $("destinationServer").value;
-  if (!destinationId) return;
-  $("destinationImagesHint").textContent = "Loading destination images…";
-  try {
-    const payload = await api(`/api/images?server_id=${encodeURIComponent(destinationId)}`);
-    state.destinationImages = payload.images || [];
-    $("destinationImageChoices").innerHTML = state.destinationImages.map((item) =>
-      `<option value="${escapeHtml(item.reference)}">${escapeHtml(item.short_id || "")}</option>`
-    ).join("");
-    $("destinationImagesHint").textContent = `${state.destinationImages.length} destination image reference(s) available.`;
-  } catch (error) {
-    state.destinationImages = [];
-    $("destinationImageChoices").innerHTML = "";
-    $("destinationImagesHint").textContent = `Could not load destination images: ${error.message}`;
+let imageCheckSequence = 0;
+let imageCheckResults = {};
+let imageCheckKey = "";
+function imageContextKey() {
+  return JSON.stringify([$("sourceServer").value,$("destinationServer").value,state.analysis?.container?.id,$("customImageReference").value.trim(),$("existingImageReference").value.trim()]);
+}
+function renderImageAvailability(mode, item) {
+  const el = document.querySelector('[data-image-status="'+mode+'"]');
+  if (!el) return;
+  const labels = {local:"Available locally",available:"Registry manifest found",missing:"Not found",authentication:"Authentication required",unreachable:"Registry unreachable or check failed",invalid:"Invalid reference",checking:"Checking…",unknown:"Not checked"};
+  el.textContent = (labels[item?.status] || "Not checked") + (item?.reference && mode !== "transfer" ? " · "+item.reference : "");
+  el.className = "image-availability " + (["local","available"].includes(item?.status)?"good": ["missing","invalid"].includes(item?.status)?"bad":"muted");
+  const radio = document.querySelector('input[name="imageMode"][value="'+mode+'"]');
+  if (radio) {
+    radio.disabled = ["missing","invalid","authentication","unreachable","checking","unknown"].includes(item?.status) && !["existing","pull_custom"].includes(mode);
+    const card = radio.closest(".image-mode-option");
+    if(card) card.dataset.availability = item?.status || "unknown";
   }
 }
-
+async function loadDestinationImages(recommend = false) {
+  const destination = $("destinationServer").value;
+  const source = state.analysis?.container?.id;
+  if (!destination) return;
+  try {
+    const payload = await api("/api/images?server_id="+encodeURIComponent(destination));
+    if (destination !== $("destinationServer").value || source !== state.analysis?.container?.id) return;
+    state.destinationImages = payload.images || [];
+    $("destinationImageChoices").innerHTML = state.destinationImages.map(item=>'<option value="'+escapeHtml(item.reference)+'">'+escapeHtml(item.short_id || "")+'</option>').join("");
+    $("destinationImagesHint").textContent = state.destinationImages.length+" installed image reference(s).";
+    const match = state.destinationImages.find(item=>item.image_id===state.analysis?.container?.image_id);
+    if (match && recommend && selectedImageMode()==="transfer") {
+      $("existingImageReference").value = match.image_id;
+      setImageMode("existing");
+    }
+  } catch(error) {
+    $("destinationImagesHint").textContent = "Inventory unavailable: "+error.message;
+  }
+  if(recommend) await checkRegistryImages(true);
+}
+async function checkRegistryImages(recommend = false) {
+  const container = state.analysis?.container;
+  if(!container || !$("destinationServer").value) return;
+  const seq=++imageCheckSequence, key=imageContextKey();
+  imageCheckResults={}; imageCheckKey="";
+  const modes=["transfer","pull_configured","pull_latest","pull_stable","pull_source","pull_custom","existing"];
+  modes.forEach(mode=>renderImageAvailability(mode,{status:"checking"}));
+  $("registryImageStatus").textContent="Checking source image, destination inventory and registry manifests…";
+  $("checkRegistryImages").disabled = true;
+  $("checkRegistryImages").textContent = "Checking images…";
+  $("imageSourceServer").textContent="Source container — "+(serverById($("sourceServer").value)?.server_name || "");
+  $("imageSourceReference").textContent=container.image || "";
+  $("imageSourceDetail").textContent="Checking installed source image…";
+  try {
+    const result=await api("/api/image/check",{method:"POST",body:JSON.stringify({source_server_id:$("sourceServer").value,destination_server_id:$("destinationServer").value,container_id:container.id,source_image:container.image,custom_image:$("customImageReference").value.trim(),existing_image:$("existingImageReference").value.trim(),modes:modes.filter(m=>m!=="transfer")})});
+    if(seq!==imageCheckSequence || key!==imageContextKey())return;
+    imageCheckResults=result; imageCheckKey=key;
+    modes.forEach(mode=>renderImageAvailability(mode,result[mode]||{status:"invalid"}));
+    const source=result.transfer;
+    $("imageSourceDetail").textContent=source?.status==="local"?"Local image confirmed · Installed size: "+formatBytes(source.size):"Source image unavailable";
+    if(result.matching_destination?.status==="local") {
+      $("destinationImagesHint").textContent="Identical source image ID found on destination. No transfer required.";
+      if(recommend && selectedImageMode()==="transfer"){
+        $("existingImageReference").value=result.matching_destination.reference;
+        setImageMode("existing");
+        imageCheckResults.existing=result.matching_destination;
+        imageCheckKey=imageContextKey();
+        renderImageAvailability("existing",imageCheckResults.existing);
+      }
+    }
+    $("registryImageStatus").textContent=(result.errors?.length ? result.errors.join(" · ") + " · " : "") + "Checks completed. Registry manifests do not guarantee pull permissions or platform compatibility.";
+  }catch(error){
+    if(seq!==imageCheckSequence)return;
+    modes.forEach(mode=>renderImageAvailability(mode,{status:"unknown"}));
+    $("imageSourceDetail").textContent="Source verification could not complete";
+    $("registryImageStatus").textContent="Image checks failed: "+error.message;
+  } finally {
+    if(seq===imageCheckSequence){ $("checkRegistryImages").disabled=false; $("checkRegistryImages").textContent="Check images"; }
+  }
+}
 function formatBytes(value) {
   if (value === null || value === undefined) return "Unknown";
   let number = Number(value);
@@ -285,7 +347,7 @@ async function loadJobs(render = true) {
 }
 
 function statusBadge(status) {
-  const css = status === "completed" ? "good" : status === "failed" ? "bad" : status === "rolled_back" ? "warn" : "neutral";
+  const css = status === "completed" ? "good" : ["failed", "recovery_required"].includes(status) ? "bad" : status === "rolled_back" ? "warn" : "neutral";
   return `<span class="badge ${css}">${escapeHtml(String(status || "unknown").replaceAll("_", " "))}</span>`;
 }
 
@@ -311,9 +373,10 @@ function renderJobs() {
         <div class="progress-track"><div style="width:${Number(job.progress_percent || 0)}%"></div></div>
         <div class="job-meta"><span>${escapeHtml(job.phase)}</span><span>${escapeHtml(job.progress_percent || 0)}%</span><span>${escapeHtml(job.created_at || "")}</span></div>
       </div>
-      <button class="secondary job-open" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Details</button>
+      <div class="history-actions"><button class="secondary job-open" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Details</button>${["completed","rolled_back"].includes(job.status) ? `<button class="danger job-delete" data-source="${escapeHtml(job.source_server_id)}" data-job="${escapeHtml(job.id)}">Delete</button>` : ""}</div>
     </article>`).join("");
   bindJobButtons();
+  qsa(".job-delete").forEach(button => button.onclick = () => deleteHistory("finished", button.dataset.job, button.dataset.source));
 }
 
 function bindJobButtons() {
@@ -398,10 +461,12 @@ function populateMapping() {
   $("selectedContainerTitle").textContent = `${analysis.container.name} · ${analysis.container.image}`;
   updateSourceImageExamples();
   const explicitImageVersion = imageHasExplicitVersion(analysis.container.image);
-  setImageMode(explicitImageVersion ? "pull_source" : "transfer");
+  setImageMode("transfer");
   $("customImageReference").value = explicitImageVersion ? analysis.container.image : "";
   $("existingImageReference").value = "";
-  loadDestinationImages();
+  $("advancedImageOptions").open = false;
+  imageCheckResults = {}; imageCheckKey = "";
+  loadDestinationImages(true);
   $("destinationName").value = analysis.container.name;
   const mode = analysis.network.mode || "bridge";
   $("networkMode").value = mode;
@@ -416,8 +481,8 @@ function populateMapping() {
       <input class="mount-selected" type="checkbox" ${mount.selected && mount.supported ? "checked" : ""} ${mount.supported ? "" : "disabled"}>
       <div class="source"><strong>${escapeHtml(mount.target)}</strong><small>${escapeHtml(mount.type)} · ${escapeHtml(mount.source)} · ${formatBytes(mount.size_bytes)}</small></div>
       <span class="arrow">→</span>
-      <input class="mount-destination" value="${escapeHtml(destination)}" ${mount.supported ? "" : "disabled"}>
-      <span class="mapping-policy">Conflicts are resolved during preflight</span>
+      <input class="mount-destination" value="${escapeHtml(destination)}" ${mount.supported && !mount.runtime_dependency ? "" : "disabled"}>
+      <span class="mapping-policy">${mount.runtime_dependency ? "Optional runtime dependency — no data copy; requires approval" : "Conflicts are resolved during preflight"}</span>
     </div>`;
   }).join("");
 
@@ -460,6 +525,7 @@ function collectPlan() {
     return {
       ...source,
       selected: row.querySelector(".mount-selected").checked,
+      runtime_confirmed: !!source.runtime_dependency && row.querySelector(".mount-selected").checked && confirm("Reconnect the destination Docker socket? This grants powerful access to Docker on the destination host."),
       destination_path: source.type === "bind" ? destination : source.destination_path,
       destination_volume: source.type === "volume" ? destination : source.destination_volume,
       existing_policy: sameDestination ? (previous?.existing_policy || "error") : "error",
@@ -479,6 +545,7 @@ function collectPlan() {
   const sourceServer = serverById($("sourceServer").value);
   const destinationServer = serverById($("destinationServer").value);
   const imageMode = selectedImageMode();
+  if (imageCheckKey !== imageContextKey() || !["local","available"].includes(imageCheckResults[imageMode]?.status)) throw new Error("Check images and select a verified available migration method before preflight.");
   const previousSameName = previousPlan?.destination_name === destinationName;
   return {
     source_server_id: $("sourceServer").value,
@@ -571,7 +638,7 @@ function renderPreflight() {
     <div><small>Image method</small><strong>${escapeHtml(imageModeLabels[state.plan.image_mode] || state.plan.image_mode)}</strong><small>${escapeHtml(state.plan.destination_image || state.plan.source_image || "")}</small></div>
     <div><small>Network / IP</small><strong>${escapeHtml(state.plan.network.mode)} ${escapeHtml(state.plan.network.ipv4_address || "automatic")}</strong></div>`;
   $("sourcePolicyText").textContent = state.plan.keep_source_container
-    ? "The source container will remain installed but stopped. Source appdata will be retained for rollback."
+    ? "The source container remains stopped with Docker auto-restart disabled. Source data is retained; rollback does not copy new destination writes back."
     : "The source container definition will be removed after validation, but its appdata and transferred files will still be retained.";
 }
 
@@ -747,7 +814,7 @@ async function refreshOpenJob() {
     $("jobLogs").scrollTop = $("jobLogs").scrollHeight;
     const rollback = job.status === "completed" && job.plan?.keep_source_container;
     $("rollbackButton").classList.toggle("hidden", !rollback);
-    if (["completed", "failed", "rolled_back"].includes(job.status)) {
+    if (["completed", "failed", "rolled_back", "recovery_required"].includes(job.status)) {
       clearInterval(state.jobTimer);
       state.jobTimer = null;
       await loadJobs(false);
@@ -798,6 +865,28 @@ qsa("[data-go]").forEach((button) => button.onclick = () => showView(button.data
 $("mobileMenu").onclick = () => document.querySelector(".sidebar").classList.toggle("open");
 $("refreshServers").onclick = loadServers;
 $("refreshJobs").onclick = () => loadJobs();
+async function deleteHistory(category, jobId=null, sourceId=null) {
+  const localId = localServer()?.server_id;
+  const finished = category === "finished";
+  const warning = finished ? " Delete completed or rolled-back history permanently? Automatic rollback from deleted completed records will no longer be available. Containers, files and transaction backups will not be removed." : " Delete all failed migration records and their logs? Active and recovery-required jobs will be kept.";
+  if (!confirm(warning.trim())) return;
+  if (jobId && sourceId !== localId) {
+    flash("Open the source server's WebUI to delete this stored migration record.", "bad");
+    return;
+  }
+  const buttons = [$("clearHistoryLogs"), $("deleteFinishedHistory"), ...qsa(".job-delete")];
+  buttons.forEach(button=>button.disabled=true);
+  try {
+    const result = await api("/api/jobs/delete-history", {method:"POST",body:JSON.stringify({category, ...(jobId ? {job_ids:[jobId]} : {})})});
+    const deleted = new Set(result.deleted || []);
+    localStorage.setItem("unraidMigratorJobRefs", JSON.stringify(jobRefs().filter(ref=>ref.source_server_id!==localId || !deleted.has(ref.job_id))));
+    flash("Deleted "+deleted.size+" migration record(s) on this server. Other servers retain their records.");
+    await loadJobs();
+  } catch(error) { flash(error.message,"bad"); }
+  finally { buttons.forEach(button=>button.disabled=false); }
+}
+$("clearHistoryLogs").onclick = () => deleteHistory("failed");
+$("deleteFinishedHistory").onclick = () => deleteHistory("finished");
 
 $("generatePairCode").onclick = async () => {
   try {
@@ -873,3 +962,7 @@ $("rollbackButton").onclick = async () => {
 };
 
 initialize();
+
+$("checkRegistryImages").onclick = () => checkRegistryImages(false);
+$("customImageReference").addEventListener("change", () => checkRegistryImages(false));
+$("existingImageReference").addEventListener("change", () => checkRegistryImages(false));

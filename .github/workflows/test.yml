@@ -1,0 +1,81 @@
+name: Test and security scan
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+on:
+  pull_request:
+  push:
+    branches: [main, 'development/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile app.py
+          node --check web/app.js
+          python3 -c "from pathlib import Path; import xml.etree.ElementTree as ET; p=Path('templates/my-vfe-docker-unraid-migrator.xml'); root=ET.parse(p).getroot(); assert p.name == 'my-'+root.findtext('Name')+'.xml'; assert root.findtext('Repository').endswith(':0.0.2'); assert root.findtext('TemplateURL').endswith('/refs/tags/v0.0.2/'+str(p)); assert not next(x for x in root.findall('Config') if x.get('Target')=='APP_PASSWORD').text"
+      - name: Validate beta template
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          p = Path('templates/my-vfe-docker-unraid-migrator-beta.xml')
+          root = ET.parse(p).getroot()
+          cfg = {x.get('Target'): x for x in root.findall('Config')}
+          assert p.name == 'my-' + root.findtext('Name') + '.xml'
+          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2-beta.1'
+          assert cfg['WEB_PORT'].text == '8220'
+          assert cfg['RSYNC_PORT'].text == '8221'
+          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-migrator-beta'
+          assert not cfg['APP_PASSWORD'].text
+          PY
+      - name: Build test image
+        run: |
+          docker build -t vfe-migrator:ci .
+      - name: Unit and local rsync integration tests
+        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
+      - name: Build beta image with version metadata
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        run: |
+          docker build --build-arg APP_VERSION=0.0.2-beta.1 -t vfe-migrator:ci .
+          docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
+      - name: Scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: vfe-migrator:ci
+          scanners: vuln
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          format: table
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Authenticate to GHCR for beta
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested beta image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.2'
+        run: |
+          image=ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2-beta.1
+          docker tag vfe-migrator:ci "$image"
+          docker push "$image"

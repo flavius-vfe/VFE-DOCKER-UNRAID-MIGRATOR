@@ -24,7 +24,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -39,8 +41,12 @@ from typing import Any
 from xml.dom import minidom
 
 APP_NAME = "VFE Docker Unraid Migrator"
-APP_VERSION = "0.0.1"
-MIGRATION_PROTOCOL_VERSION = 6
+APP_VERSION = "0.0.2"
+# The CI-built beta image sets this environment variable; stable defaults are unchanged.
+APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
+MIGRATION_PROTOCOL_VERSION = 8
+HEALTH_TIMEOUT = max(10, int(os.getenv("HEALTH_TIMEOUT", "120")))
+HEALTH_STABLE_SECONDS = max(3, int(os.getenv("HEALTH_STABLE_SECONDS", "15")))
 BIND_ADDRESS = os.getenv("BIND_ADDRESS", "0.0.0.0")
 WEB_PORT = int(os.getenv("WEB_PORT", os.getenv("PORT", "8210")))
 RSYNC_PORT = int(os.getenv("RSYNC_PORT", "8211"))
@@ -510,6 +516,15 @@ class DockerClient:
         if status not in {204, 304}:
             raise self._error(status, body)
 
+    def rename_container(self, container_id: str, name: str) -> None:
+        quoted = urllib.parse.quote(container_id, safe="")
+        target = urllib.parse.quote(name, safe="")
+        self.json_request("POST", f"/containers/{quoted}/rename?name={target}")
+
+    def set_restart_policy(self, container_id: str, policy: dict[str, Any]) -> None:
+        quoted = urllib.parse.quote(container_id, safe="")
+        self.json_request("POST", f"/containers/{quoted}/update", {"RestartPolicy": policy})
+
     def remove_container(self, container_id: str) -> None:
         quoted = urllib.parse.quote(container_id, safe="")
         status, _, body = self.request("DELETE", f"/containers/{quoted}?v=0&force=0")
@@ -558,9 +573,17 @@ def validate_port(value: Any, *, field: str) -> int:
 def atomic_write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + f".{uuid.uuid4().hex}.tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(temporary, 0o600)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     temporary.replace(path)
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def default_state() -> dict[str, Any]:
@@ -807,6 +830,11 @@ def generate_pair_code() -> dict[str, Any]:
 
 
 def consume_pair_code(code: str) -> None:
+    with STATE_LOCK:
+        _consume_pair_code_locked(code)
+
+
+def _consume_pair_code_locked(code: str) -> None:
     state = load_state()
     record = state.get("pair_code")
     if not record or int(record.get("expires", 0)) < int(time.time()):
@@ -854,7 +882,26 @@ def validate_host_path(path: str) -> str:
 
 def host_to_local(path: str) -> Path:
     normalized = validate_host_path(path)
-    return HOST_PREFIX / normalized.lstrip("/")
+    local = HOST_PREFIX / normalized.lstrip("/")
+    current = HOST_PREFIX
+    if current.is_symlink():
+        raise AppError("Host mount prefix cannot be a symlink", 409)
+    for part in Path(normalized).parts[1:]:
+        current = current / part
+        if current.is_symlink():
+            raise AppError(f"Symlinked host path is not supported: {normalized}", 409)
+    resolved = local.resolve()
+    if not any(resolved.is_relative_to((HOST_PREFIX / root.lstrip("/")).resolve())
+               for root in ALLOWED_HOST_ROOTS):
+        raise AppError("Resolved host path escaped allowed roots", 409)
+    parts = Path(normalized).parts
+    if len(parts) <= 3 and len(parts) > 1 and parts[1] == "mnt":
+        raise AppError("Refusing to migrate a whole Unraid disk or storage root", 409)
+    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
+        raise AppError("Refusing to migrate protected agent data", 409)
+    if len(parts) == 4 and parts[1] == "mnt" and parts[-1] == "appdata":
+        raise AppError("Refusing to migrate the entire appdata share", 409)
+    return local
 
 
 def local_to_host(path: Path) -> str:
@@ -1037,7 +1084,9 @@ def analyze_container(container_id: str, include_sizes: bool = True) -> dict[str
             item["destination_path"] = source
         else:
             item["destination_path"] = source
-        if item["supported"] and host_path_allowed(source):
+        if mount_type == "bind" and source == "/var/run/docker.sock":
+            item.update(runtime_dependency=True, selected=False, supported=True, exists=True, size_bytes=0)
+        elif item["supported"] and host_path_allowed(source):
             local = host_to_local(source)
             item["exists"] = local.exists()
             item["is_file"] = local.is_file()
@@ -1152,9 +1201,23 @@ def conflict(code: str, message: str, *, context: dict[str, Any] | None = None, 
     }
 
 
+def assert_no_nested_mounts(local: Path) -> None:
+    # Bind mounts can share a device ID, so ismount()/st_dev alone is insufficient.
+    if not Path("/proc/self/mountinfo").exists():
+        return
+    for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        mount = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+        if mount != local and mount.is_relative_to(local):
+            raise AppError(f"Nested filesystem mount under {local}; refusing storage mutation", 409)
+
+
 def clear_destination_path(destination: str, *, is_file: bool = False) -> None:
     destination = validate_host_path(destination)
     local = host_to_local(destination)
+    assert_no_nested_mounts(local)
     if local.is_symlink():
         local.unlink()
     elif local.exists() and local.is_file():
@@ -1171,6 +1234,140 @@ def clear_destination_path(destination: str, *, is_file: bool = False) -> None:
         local.mkdir(parents=True, exist_ok=True)
 
 
+def runtime_socket(mapping):
+    return mapping.get("type") == "bind" and mapping.get("source") == "/var/run/docker.sock"
+
+
+def check_runtime_socket(mapping):
+    if not runtime_socket(mapping) or mapping.get("destination_path") != "/var/run/docker.sock" or not mapping.get("runtime_confirmed"):
+        raise AppError("Docker socket requires explicit approval and the original socket path", 409)
+    if not stat.S_ISSOCK(Path("/var/run/docker.sock").stat().st_mode):
+        raise AppError("Destination Docker socket is unavailable", 409)
+
+
+def storage_groups(plan):
+    groups = {}
+    for mapping in plan.get("mounts") or []:
+        if not mapping.get("selected", True) or runtime_socket(mapping):
+            continue
+        key = (mapping.get("type"), mapping.get("destination_volume") if mapping.get("type") == "volume" else mapping.get("destination_path"))
+        group = groups.setdefault(key, [])
+        if group:
+            first = group[0]
+            for field in ("source", "is_file", "existing_policy", "destructive_confirmed"):
+                default = "error" if field == "existing_policy" else False if field in {"is_file", "destructive_confirmed"} else None
+                if field in {"existing_policy", "destructive_confirmed"} and mapping.get("existing_policy", "error") == "error" and not mapping.get("destructive_confirmed"):
+                    continue
+                if first.get(field, default) != mapping.get(field, default):
+                    raise AppError(f"Conflicting mappings for {key[1]}: source and storage policy must match", 409)
+        group.append(mapping)
+    return list(groups.values())
+
+
+def agent_inspect(inspect):
+    image = str((inspect.get("Config") or {}).get("Image") or "")
+    repository = image.split("@")[0].rsplit(":", 1)[0]
+    return repository.lower() == "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator" and any(m.get("Destination") == "/data" for m in inspect.get("Mounts") or [])
+
+
+def registry_image_status(reference):
+    reference = validate_explicit_image_reference(reference)
+    if reference.startswith("-"):
+        raise AppError("Invalid image reference", 400)
+    try:
+        result = subprocess.run(["docker", "manifest", "inspect", reference], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "unreachable", "reference": reference}
+    if result.returncode == 0:
+        return {"status": "available", "reference": reference}
+    error = result.stderr.lower()
+    status = "authentication" if any(x in error for x in ("unauthorized", "denied", "authentication", "forbidden")) else "missing" if any(x in error for x in ("manifest unknown", "no such manifest", "not found")) else "unreachable"
+    return {"status": status, "reference": reference}
+
+
+def check_images_on_servers(payload):
+    local_id = load_state()["server_id"]
+    source_id = str(payload.get("source_server_id") or "")
+    destination_id = str(payload.get("destination_server_id") or "")
+    errors = []
+    try:
+        source = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
+    except (AppError, OSError) as exc:
+        name = get_peer(source_id).get("server_name", source_id) if source_id != local_id else "local server"
+        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        # Existing signed analysis and image inventory endpoints can verify older peers.
+        try:
+            analysis = get_server_analysis(source_id, str(payload["container_id"]))
+            container = analysis["container"]
+            image_id = container.get("image_id", "")
+            inventory = get_server_images(source_id)["images"]
+            match = next((x for x in inventory if image_id and x.get("image_id") == image_id), None)
+            source = {"status": "local" if match else "missing", "reference": container.get("image", ""), "image_id": image_id, "size": match.get("size") if match else None}
+        except (AppError, OSError, KeyError) as fallback:
+            source = {"status": "unreachable", "reference": str(payload.get("source_image") or ""), "image_id": ""}
+            errors.append(f"Source inventory check failed: {fallback}")
+    request = {**payload, "source_image": source["reference"], "source_image_id": source["image_id"]}
+    try:
+        result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
+    except (AppError, OSError) as exc:
+        name = get_peer(destination_id).get("server_name", destination_id) if destination_id != local_id else "local server"
+        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        result = {mode: {"status": "unreachable"} for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing")}
+        try:
+            inventory = get_server_images(destination_id)["images"]
+            image_id = source["image_id"]
+            match = next((x for x in inventory if image_id and x.get("image_id") == image_id), None)
+            result["matching_destination"] = {"status": "local" if match else "missing", "reference": image_id}
+            for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing"):
+                try:
+                    ref = destination_image_reference({**request, "image_mode": mode})
+                    found = next((x for x in inventory if ref in (x.get("reference"), x.get("image_id"))), None)
+                    result[mode] = {"status": "local" if found else ("missing" if mode == "existing" else "unreachable"), "reference": ref}
+                except AppError:
+                    result[mode] = {"status": "invalid"}
+        except (AppError, OSError, KeyError) as fallback:
+            errors.append(f"Destination inventory check failed: {fallback}")
+    result["transfer"] = source
+    result["errors"] = errors
+    return result
+
+
+def source_image_status(payload):
+    client = DockerClient()
+    container = client.inspect_container(str(payload["container_id"]))
+    image_id = str(container.get("Image") or "")
+    info = client.inspect_image(image_id) if IMAGE_ID_RE.fullmatch(image_id) else None
+    return {"status": "local" if info else "missing", "reference": str((container.get("Config") or {}).get("Image") or image_id), "image_id": image_id, "size": info.get("Size") if info else None}
+
+
+def image_availability(payload):
+    client = DockerClient()
+    source = str(payload.get("source_image") or "")
+    modes = payload.get("modes") or ["pull_configured", "pull_latest", "pull_stable", "pull_source"]
+    result = {}
+    checked = {}
+    for mode in modes:
+        if mode not in {"pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing"}:
+            continue
+        try:
+            reference = destination_image_reference({**payload, "image_mode": mode})
+            present = client.inspect_image(reference)
+            if present:
+                result[mode] = {"status": "local", "reference": reference, "image_id": present.get("Id")}
+            elif mode == "existing":
+                result[mode] = {"status": "missing", "reference": reference}
+            else:
+                if reference not in checked:
+                    checked[reference] = registry_image_status(reference)
+                result[mode] = checked[reference]
+        except AppError:
+            result[mode] = {"status": "invalid", "reference": source}
+    source_id = str(payload.get("source_image_id") or "")
+    match = client.inspect_image(source_id) if IMAGE_ID_RE.fullmatch(source_id) else None
+    result["matching_destination"] = {"status": "local" if match else "missing", "reference": source_id}
+    return result
+
+
 def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -1184,7 +1381,7 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
         existing_name = container_summary(existing_container)["name"]
         context = {"container_name": existing_name, "container_id": existing_container.get("Id", "")}
         if name_policy == "replace" and plan.get("destination_name_replace_confirmed"):
-            warnings.append(conflict("name_replace", f"Existing destination container {existing_name} will be stopped and removed before recreation.", context=context))
+            warnings.append(conflict("name_replace", f"Existing destination container {existing_name} will be stopped and retained under a backup name before recreation.", context=context))
         else:
             issues.append(conflict(
                 "name_conflict",
@@ -1199,7 +1396,19 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     total_size = 0
     destination_paths: list[str] = []
     seen_destinations: set[str] = set()
-    for mapping_index, mapping in enumerate(plan.get("mounts") or []):
+    try:
+        groups = storage_groups(plan)
+    except AppError as exc:
+        issues.append(conflict("shared_mapping", str(exc)))
+        groups = []
+    for mapping in plan.get("mounts") or []:
+        if mapping.get("selected", True) and runtime_socket(mapping):
+            try:
+                check_runtime_socket(mapping)
+                warnings.append(conflict("runtime_socket", "Docker socket will be reconnected, not transferred; grants host Docker control."))
+            except (AppError, OSError) as exc:
+                issues.append(conflict("runtime_socket", str(exc)))
+    for mapping_index, mapping in enumerate([group[0] for group in groups]):
         if not mapping.get("selected", True):
             continue
         mount_id = str(mapping.get("id") or f"mount-{mapping_index}")
@@ -1243,7 +1452,7 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
                     if policy == "merge":
                         warnings.append(conflict("path_merge", f"Source files will overwrite matching files at {destination}; destination-only files will be kept.", context=context))
                     elif policy == "replace" and mapping.get("destructive_confirmed"):
-                        warnings.append(conflict("path_replace", f"All existing contents at {destination} will be deleted before transfer.", context=context))
+                        warnings.append(conflict("path_replace", f"Existing contents at {destination} will be backed up before replacement.", context=context))
                     else:
                         issues.append(conflict(
                             "path_not_empty",
@@ -1291,7 +1500,7 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
                             ],
                         ))
                     elif policy == "replace" and mapping.get("destructive_confirmed"):
-                        warnings.append(conflict("volume_replace", f"Docker volume {volume_name} will be deleted and recreated before transfer.", context=context))
+                        warnings.append(conflict("volume_replace", f"Docker volume {volume_name} contents will be backed up before replacement.", context=context))
                     elif policy == "skip":
                         warnings.append(conflict("volume_skip", f"Existing Docker volume {volume_name} will be mounted without transferring source volume data.", context=context))
                     else:
@@ -1313,6 +1522,11 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
         if isinstance(size, int) and size > 0 and not (mount_type == "volume" and policy == "skip"):
             total_size += size
 
+    if not issues:
+        try:
+            inspect_destination_storage(plan, client, existing_container)
+        except (AppError, OSError) as exc:
+            issues.append(conflict("storage_safety", str(exc)))
     replace_container_id = str((existing_container or {}).get("Id") or "") if name_policy == "replace" and plan.get("destination_name_replace_confirmed") else ""
     used = published_ports_in_use(replace_container_id or None)
     requested_ports: set[tuple[str, str, str]] = set()
@@ -1407,6 +1621,12 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     try:
         image_reference = destination_image_reference(plan)
         plan["destination_image"] = image_reference
+        if image_mode.startswith("pull_") and not client.inspect_image(image_reference):
+            checked = registry_image_status(image_reference)
+            if checked["status"] == "missing":
+                issues.append(conflict("registry_missing", f"Registry image not found: {image_reference}", actions=[{"id": "image_transfer", "label": "Transfer exact source image"}, {"id": "image_custom", "label": "Choose another tag"}]))
+            elif checked["status"] != "available":
+                warnings.append(conflict("registry_unverified", f"Registry check for {image_reference}: {checked['status']}. Pull may fail; exact transfer is safer."))
         if image_mode == "existing" and not client.inspect_image(image_reference):
             issues.append(conflict("image_missing", f"Image {image_reference} is not present on the destination.", context={"image": image_reference}, actions=[{"id": "image_existing_change", "label": "Choose destination image"}, {"id": "image_custom", "label": "Pull custom tag"}, {"id": "image_transfer", "label": "Transfer exact source image"}]))
     except AppError as exc:
@@ -1431,13 +1651,13 @@ def destination_preflight(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def prepare_destination_storage(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    apply_destination_container_policy(plan)
+def prepare_destination_storage(plan: dict[str, Any], *, transactional: bool = False) -> list[dict[str, Any]]:
+    if not transactional:
+        apply_destination_container_policy(plan)
     client = DockerClient()
     prepared = []
-    for mapping in plan.get("mounts") or []:
-        if not mapping.get("selected", True):
-            continue
+    for group in storage_groups(plan):
+        mapping = group[0]
         policy = str(mapping.get("existing_policy") or "error")
         if mapping.get("type") == "bind":
             destination = validate_host_path(str(mapping["destination_path"]))
@@ -1457,17 +1677,29 @@ def prepare_destination_storage(plan: dict[str, Any]) -> list[dict[str, Any]]:
             if policy == "replace" and volume is not None:
                 if not mapping.get("destructive_confirmed"):
                     raise AppError(f"Deletion of Docker volume {volume_name} was not confirmed", 409)
-                client.remove_volume(volume_name)
-                volume = None
+                if transactional:
+                    clear_destination_path(str(volume["Mountpoint"]))
+                else:
+                    client.remove_volume(volume_name)
+                    volume = None
             if volume is None:
                 if policy == "skip":
                     raise AppError(f"Docker volume {volume_name} does not exist and cannot be skipped", 409)
-                volume = client.create_volume(volume_name)
+                volume = client.create_volume(volume_name, {"com.unraid.migrator.job_id": str(plan["job_id"])}) if transactional else client.create_volume(volume_name)
             mountpoint = str(volume.get("Mountpoint") or f"/var/lib/docker/volumes/{volume_name}/_data")
             local = host_to_local(mountpoint)
             local.mkdir(parents=True, exist_ok=True)
             prepared.append({**mapping, "destination_path": mountpoint, "destination_volume": volume_name, "transfer_data": policy != "skip"})
-    return prepared
+    expanded = []
+    for group, primary in zip(storage_groups(plan), prepared):
+        expanded.append(primary)
+        for alias in group[1:]:
+            expanded.append({**primary, **alias, "destination_path": primary["destination_path"], "transfer_data": False})
+    for mapping in plan.get("mounts") or []:
+        if mapping.get("selected", True) and runtime_socket(mapping):
+            check_runtime_socket(mapping)
+            expanded.append({**mapping, "transfer_data": False})
+    return expanded
 
 def ensure_destination_network(plan: dict[str, Any]) -> None:
     network = plan.get("network") or {}
@@ -1741,7 +1973,9 @@ def rewrite_unraid_template(xml_text: str | None, plan: dict[str, Any], prepared
     for node in root.findall("Config"):
         config_type = node.attrib.get("Type")
         target = node.attrib.get("Target", "")
-        if config_type == "Path" and target in mount_by_target:
+        if config_type == "Path" and target not in mount_by_target:
+            root.remove(node)
+        elif config_type == "Path" and target in mount_by_target:
             mapping = mount_by_target[target]
             value = mapping.get("destination_volume") if mapping.get("type") == "volume" else mapping.get("destination_path")
             node.text = str(value or "")
@@ -1757,16 +1991,31 @@ def rewrite_unraid_template(xml_text: str | None, plan: dict[str, Any], prepared
     return minidom.parseString(rough).toprettyxml(indent="  ")
 
 
+def destination_template_path(container_name: str) -> Path:
+    current = HOST_PREFIX
+    if current.is_symlink():
+        raise AppError("Unsafe template mount", 409)
+    for part in Path(TEMPLATE_HOST_DIR).parts[1:]:
+        current = current / part
+        if current.is_symlink():
+            raise AppError("Symlinked template directory is not supported", 409)
+    path = current / ("my-" + safe_name(container_name) + ".xml")
+    if path.is_symlink():
+        raise AppError("Destination template is a symlink", 409)
+    return path
+
+
 def save_unraid_template(container_name: str, xml_text: str) -> str:
-    template_dir = HOST_PREFIX / TEMPLATE_HOST_DIR.lstrip("/")
-    template_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"my-{safe_name(container_name)}.xml"
-    path = template_dir / filename
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(xml_text, encoding="utf-8")
-    os.chmod(temporary, 0o600)
+    path = destination_template_path(container_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(xml_text)
+        handle.flush()
+        os.fsync(handle.fileno())
     temporary.replace(path)
-    return filename
+    return path.name
 
 
 # ---------- temporary rsync daemon ----------
@@ -1779,13 +2028,21 @@ def stop_rsync_daemon(job_id: str | None = None) -> None:
         if job_id and ACTIVE_RSYNC.get("job_id") != job_id:
             return
         process: subprocess.Popen | None = ACTIVE_RSYNC.get("process")
-        if process and process.poll() is None:
-            process.terminate()
+        if process:
+            # Terminate the entire receiver group, including forked connections.
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         if process and process.stderr:
             process.stderr.close()
         for key in ("config", "secrets", "pid", "log"):
@@ -1818,6 +2075,8 @@ def start_rsync_daemon_for_local_path(
         raise AppError("Source server LAN IP is not configured", 409)
     source_ip = validate_ipv4(source_ip, field="Source server LAN IP")
     with RSYNC_LOCK:
+        if ACTIVE_RSYNC and ACTIVE_RSYNC.get("job_id") != job_id:
+            raise AppError("Another migration owns the rsync receiver", 409)
         stop_rsync_daemon()
         RSYNC_DIR.mkdir(parents=True, exist_ok=True)
         token = secrets.token_urlsafe(24)
@@ -1856,6 +2115,7 @@ list = false
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
         deadline = time.time() + 8
         while time.time() < deadline:
@@ -1894,6 +2154,7 @@ list = false
 def start_rsync_daemon(job_id: str, destination_path: str, source_ip: str, is_file: bool = False) -> dict[str, Any]:
     destination_path = validate_host_path(destination_path)
     local = host_to_local(destination_path)
+    assert_no_nested_mounts(local)
     return start_rsync_daemon_for_local_path(job_id, local, source_ip, is_file=is_file)
 
 
@@ -1969,6 +2230,7 @@ def run_rsync(
     log_callback=None,
 ) -> None:
     local = host_to_local(source_path)
+    assert_no_nested_mounts(local)
     run_rsync_local_path(
         local,
         receiver,
@@ -2043,6 +2305,38 @@ def job_log(job_id: str, message: str) -> None:
     LOG.info("job=%s %s", job_id, message)
 
 
+def delete_history_jobs(category, job_ids=None):
+    """Remove selected terminal records; never touch containers or transaction journals."""
+    allowed = {"failed"} if category == "failed" else {"completed", "rolled_back"} if category == "finished" else set()
+    if not allowed:
+        raise AppError("Invalid history category", 400)
+    if job_ids is not None:
+        if not isinstance(job_ids, list) or len(job_ids) > 100:
+            raise AppError("Invalid job selection", 400)
+        for job_id in job_ids:
+            try:
+                if str(uuid.UUID(job_id)) != job_id:
+                    raise ValueError()
+            except (ValueError, TypeError, AttributeError):
+                raise AppError("Invalid job ID", 400)
+    deleted = []
+    protected = []
+    with MIGRATION_START_LOCK, JOBS_LOCK:
+        paths = list(JOBS_DIR.glob("*.json")) if job_ids is None else [job_path(job_id) for job_id in job_ids]
+        for path in paths:
+            if not path.is_file() or path.is_symlink():
+                continue
+            job = json.loads(path.read_text(encoding="utf-8"))
+            job_id = job.get("id")
+            thread = JOB_THREADS.get(job_id)
+            if job.get("status") not in allowed or (thread and thread.is_alive()):
+                protected.append(job_id)
+                continue
+            path.unlink()
+            deleted.append(job_id)
+    return {"deleted": deleted, "protected": protected}
+
+
 def list_jobs() -> list[dict[str, Any]]:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     result = []
@@ -2061,6 +2355,8 @@ def destination_call(plan: dict[str, Any], path: str, payload: Any | None = None
     local_id = load_state()["server_id"]
     if destination_id == local_id:
         raise AppError("Internal destination call cannot target the local source agent", 500)
+    if method == "POST" and plan.get("_job_id"):
+        payload = {**(payload or {}), "job_id": plan["_job_id"]}
     return signed_peer_json(destination_id, path, method, payload, timeout=timeout)
 
 
@@ -2213,7 +2509,7 @@ def ensure_destination_image(job_id: str, plan: dict[str, Any]) -> str:
             job_log(job_id, f"Destination image: {message}")
             last_message = message
         elapsed = IMAGE_PULL_TIMEOUT - max(0, int(deadline - time.monotonic()))
-        image_progress = 77 + min(6, int((elapsed / max(1, IMAGE_PULL_TIMEOUT)) * 6))
+        image_progress = 2 + min(13, int((elapsed / max(1, IMAGE_PULL_TIMEOUT)) * 13))
         update_job(job_id, progress_percent=image_progress)
         if status.get("status") == "complete":
             image_id = str(status.get("image_id") or "")
@@ -2395,7 +2691,7 @@ def transfer_image_to_peer(job_id: str, plan: dict[str, Any]) -> str:
                 save_image_archive(
                     image,
                     temp,
-                    lambda size: update_job(job_id, bytes_transferred=size, progress_percent=78),
+                    lambda size: update_job(job_id, bytes_transferred=size, progress_percent=3),
                 )
                 save_error = None
                 break
@@ -2423,7 +2719,7 @@ def transfer_image_to_peer(job_id: str, plan: dict[str, Any]) -> str:
             update_job(
                 job_id,
                 bytes_transferred=byte_count,
-                progress_percent=min(82, 78 + int(percent * 4 / 100)),
+                progress_percent=min(15, 3 + int(percent * 12 / 100)),
             )
 
         last_transfer_error: Exception | None = None
@@ -2482,7 +2778,7 @@ def transfer_image_to_peer(job_id: str, plan: dict[str, Any]) -> str:
             job_id,
             destination_image_id=image_id,
             destination_image_created_by_job=bool(result.get("created_by_job")),
-            progress_percent=83,
+            progress_percent=16,
         )
         job_log(job_id, f"Exact source image loaded on destination: {image_id[:19]}")
         return image_id
@@ -2504,11 +2800,29 @@ def migration_worker(job_id: str) -> None:
     client = DockerClient()
     source_id = plan["container_id"]
     source_was_running = False
-    source_stopped = False
+    plan["_job_id"] = job_id
+    commit_attempted = False
     try:
-        update_job(job_id, status="running", phase="analyzing", progress_percent=1)
+        update_job(job_id, status="running", phase="analyzing", progress_percent=1, plan=plan)
+        destination_call(plan, "/peer/job/reserve", {"job_id": job_id})
         job_log(job_id, "Reading source container configuration")
         source_inspect = client.inspect_container(source_id)
+        if is_self_container(str(source_inspect.get("Id") or source_id)):
+            raise AppError("The migration agent cannot migrate itself", 409)
+        source_mounts = {str(m.get("Destination")): m for m in source_inspect.get("Mounts") or []}
+        for mapping in plan.get("mounts") or []:
+            if not mapping.get("selected", True):
+                continue
+            original = source_mounts.get(str(mapping.get("target")))
+            if not original or original.get("Source") != mapping.get("source") or original.get("Type") != mapping.get("type"):
+                raise AppError("Source mounts changed; re-analyze the container before migrating", 409)
+            if runtime_socket(mapping):
+                check_runtime_socket(mapping)
+            else:
+                local = host_to_local(str(mapping["source"]))
+                assert_no_nested_mounts(local)
+        if plan.get("image_mode") == "transfer":
+            plan["source_image_id"] = str(source_inspect.get("Image") or "")
         source_was_running = bool((source_inspect.get("State") or {}).get("Running"))
         update_job(job_id, source_was_running=source_was_running)
 
@@ -2520,80 +2834,7 @@ def migration_worker(job_id: str) -> None:
         for warning in preflight.get("warnings") or []:
             job_log(job_id, f"Preflight decision: {warning.get('message', warning.get('code', 'warning'))}")
 
-        update_job(job_id, phase="preparing_destination", progress_percent=3)
-        prepared_result = destination_call(plan, "/peer/storage/prepare", plan)
-        prepared_mounts = prepared_result["mounts"]
-        if prepared_result.get("removed_container_id"):
-            job_log(job_id, f"Removed existing destination container selected for replacement: {str(prepared_result['removed_container_id'])[:12]}")
-        plan["prepared_mounts"] = prepared_mounts
-        update_job(job_id, plan=plan)
-
-        transfer_mounts = [mapping for mapping in prepared_mounts if mapping.get("transfer_data", True)]
-        if plan.get("initial_sync", True) and transfer_mounts:
-            update_job(job_id, phase="initial_sync", progress_percent=5)
-            for index, mapping in enumerate(transfer_mounts):
-                receiver = destination_call(
-                    plan,
-                    "/peer/rsync/start",
-                    {
-                        "job_id": job_id,
-                        "destination_path": mapping["destination_path"],
-                        "is_file": bool(mapping.get("is_file")),
-                    },
-                )
-                try:
-                    def progress(byte_count: int, percent: int, idx=index) -> None:
-                        overall = 5 + int(((idx + percent / 100) / max(1, len(transfer_mounts))) * 40)
-                        update_job(job_id, bytes_transferred=byte_count, progress_percent=min(45, overall))
-
-                    run_rsync(
-                        mapping["source"],
-                        receiver,
-                        get_peer(plan["destination_server_id"])["lan_ip"],
-                        final_pass=False,
-                        delete_destination=False,
-                        progress_callback=progress,
-                        log_callback=lambda message: job_log(job_id, message),
-                    )
-                finally:
-                    destination_call(plan, "/peer/rsync/stop", {"job_id": job_id})
-
-        update_job(job_id, phase="stopping_source", progress_percent=48)
-        if source_was_running:
-            job_log(job_id, f"Stopping source container {plan['container_name']}")
-            client.stop_container(source_id)
-            source_stopped = True
-            update_job(job_id, source_stopped=True)
-
-        update_job(job_id, phase="final_sync", progress_percent=50)
-        for index, mapping in enumerate(transfer_mounts):
-            receiver = destination_call(
-                plan,
-                "/peer/rsync/start",
-                {
-                    "job_id": job_id,
-                    "destination_path": mapping["destination_path"],
-                    "is_file": bool(mapping.get("is_file")),
-                },
-            )
-            try:
-                def progress_final(byte_count: int, percent: int, idx=index) -> None:
-                    overall = 50 + int(((idx + percent / 100) / max(1, len(transfer_mounts))) * 25)
-                    update_job(job_id, bytes_transferred=byte_count, progress_percent=min(75, overall))
-
-                run_rsync(
-                    mapping["source"],
-                    receiver,
-                    get_peer(plan["destination_server_id"])["lan_ip"],
-                    final_pass=True,
-                    delete_destination=str(mapping.get("existing_policy") or "error") != "merge",
-                    progress_callback=progress_final,
-                    log_callback=lambda message: job_log(job_id, message),
-                )
-            finally:
-                destination_call(plan, "/peer/rsync/stop", {"job_id": job_id})
-
-        update_job(job_id, phase="image", progress_percent=77)
+        update_job(job_id, phase="image", progress_percent=2)
         image_mode = plan.get("image_mode", "pull_source")
         if image_mode == "transfer":
             job_log(job_id, f"Transferring exact local image {plan.get('source_image') or plan.get('image')} to destination")
@@ -2604,6 +2845,93 @@ def migration_worker(job_id: str) -> None:
         plan["resolved_image"] = destination_image_id or destination_image_reference(plan)
         update_job(job_id, plan=plan)
 
+        update_job(job_id, phase="preparing_destination", progress_percent=17)
+        prepared_result = destination_call(plan, "/peer/storage/prepare", plan, timeout=TRANSFER_TIMEOUT)
+        prepared_mounts = prepared_result["mounts"]
+        if prepared_result.get("removed_container_id"):
+            job_log(job_id, f"Removed existing destination container selected for replacement: {str(prepared_result['removed_container_id'])[:12]}")
+        plan["prepared_mounts"] = prepared_mounts
+        update_job(job_id, plan=plan)
+
+        transfer_mounts = [mapping for mapping in prepared_mounts if mapping.get("transfer_data", True)]
+        job_log(job_id, f"Prepared {len(prepared_mounts)} container mappings; {len(transfer_mounts)} unique storage transfers")
+        if plan.get("initial_sync", True) and transfer_mounts:
+            update_job(job_id, phase="initial_sync", progress_percent=20)
+            for index, mapping in enumerate(transfer_mounts):
+                receiver = destination_call(
+                    plan,
+                    "/peer/rsync/start",
+                    {
+                        "job_id": job_id,
+                        "destination_path": mapping["destination_path"],
+                        "is_file": bool(mapping.get("is_file")),
+                    },
+                )
+                sync_ok = False
+                try:
+                    def progress(byte_count: int, percent: int, idx=index) -> None:
+                        overall = 20 + int(((idx + percent / 100) / max(1, len(transfer_mounts))) * 30)
+                        update_job(job_id, bytes_transferred=byte_count, progress_percent=min(50, overall))
+
+                    run_rsync(
+                        mapping["source"],
+                        receiver,
+                        get_peer(plan["destination_server_id"])["lan_ip"],
+                        final_pass=False,
+                        delete_destination=False,
+                        progress_callback=progress,
+                        log_callback=lambda message: job_log(job_id, message),
+                    )
+                    sync_ok = True
+                finally:
+                    destination_call(plan, "/peer/rsync/stop", {"job_id": job_id, "complete": sync_ok}, timeout=TRANSFER_TIMEOUT)
+
+        update_job(job_id, phase="stopping_source", progress_percent=52)
+        current_source = client.inspect_container(source_id)
+        source_was_running = bool((current_source.get("State") or {}).get("Running"))
+        original_policy = (current_source.get("HostConfig") or {}).get("RestartPolicy") or {"Name": "no"}
+        update_job(job_id, source_was_running=source_was_running, source_stop_intent=True,
+                   source_restart_policy=original_policy)
+        client.set_restart_policy(source_id, {"Name": "no", "MaximumRetryCount": 0})
+        if source_was_running:
+            job_log(job_id, f"Stopping source container {plan['container_name']}")
+            client.stop_container(source_id)
+        if (client.inspect_container(source_id).get("State") or {}).get("Running"):
+            raise AppError("Source is still running; refusing cutover", 409)
+        update_job(job_id, source_stopped=True)
+
+        update_job(job_id, phase="final_sync", progress_percent=55)
+        for index, mapping in enumerate(transfer_mounts):
+            receiver = destination_call(
+                plan,
+                "/peer/rsync/start",
+                {
+                    "job_id": job_id,
+                    "destination_path": mapping["destination_path"],
+                    "is_file": bool(mapping.get("is_file")),
+                },
+            )
+            sync_ok = False
+            try:
+                def progress_final(byte_count: int, percent: int, idx=index) -> None:
+                    overall = 55 + int(((idx + percent / 100) / max(1, len(transfer_mounts))) * 24)
+                    update_job(job_id, bytes_transferred=byte_count, progress_percent=min(79, overall))
+
+                run_rsync(
+                    mapping["source"],
+                    receiver,
+                    get_peer(plan["destination_server_id"])["lan_ip"],
+                    final_pass=True,
+                    delete_destination=str(mapping.get("existing_policy") or "error") != "merge",
+                    progress_callback=progress_final,
+                    log_callback=lambda message: job_log(job_id, message),
+                )
+                sync_ok = True
+            finally:
+                destination_call(plan, "/peer/rsync/stop", {"job_id": job_id, "complete": sync_ok}, timeout=TRANSFER_TIMEOUT)
+
+        if (client.inspect_container(source_id).get("State") or {}).get("Running"):
+            raise AppError("Source restarted during transfer; refusing cutover", 409)
         update_job(job_id, phase="creating_destination", progress_percent=84)
         create_result = destination_call(
             plan,
@@ -2634,20 +2962,23 @@ def migration_worker(job_id: str) -> None:
         update_job(job_id, destination_template=template_result.get("filename"))
 
         update_job(job_id, phase="validating", progress_percent=94)
-        time.sleep(3)
-        validation = destination_call(
-            plan,
-            "/peer/container/validate",
-            {"container_id": destination_container_id},
-        )
-        if not validation.get("running"):
-            raise AppError(f"Destination container did not remain running: {validation.get('status')}", 500)
+        validation = wait_for_destination_health(plan, destination_container_id)
         job_log(job_id, f"Destination validation passed; state={validation.get('status')}")
 
+        if (client.inspect_container(source_id).get("State") or {}).get("Running"):
+            raise AppError("Source restarted before commit; refusing cutover", 409)
+        update_job(job_id, commit_attempted=True)
+        commit_attempted = True
+        result = destination_call(plan, "/peer/job/commit", {"job_id": job_id})
+        if not result.get("ok"):
+            raise AppError("Destination commit was not confirmed", 409)
         if not plan.get("keep_source_container", True):
-            update_job(job_id, phase="source_cleanup", progress_percent=97)
-            client.remove_container(source_id)
-            job_log(job_id, "Source container definition removed; source files were retained")
+            try:
+                update_job(job_id, phase="source_cleanup", progress_percent=97)
+                client.remove_container(source_id)
+                job_log(job_id, "Source container definition removed; source files were retained")
+            except Exception as exc:
+                job_log(job_id, f"Migration committed; source cleanup failed: {exc}")
 
         update_job(
             job_id,
@@ -2660,39 +2991,33 @@ def migration_worker(job_id: str) -> None:
         job_log(job_id, "Migration completed successfully")
     except Exception as exc:
         LOG.exception("Migration failed: %s", job_id)
-        try:
-            destination_call(plan, "/peer/rsync/stop", {"job_id": job_id})
-        except Exception:
-            pass
-        try:
-            cleanup_result = destination_call(
-                plan,
-                "/peer/job/cleanup",
-                {
-                    "job_id": job_id,
-                    "destination_name": str(plan.get("destination_name") or ""),
-                },
-                timeout=max(30, PEER_TIMEOUT),
-            )
-            removed = cleanup_result.get("removed_containers") or []
-            if removed:
-                job_log(job_id, f"Removed failed destination container(s): {', '.join(item[:12] for item in removed)}")
-        except Exception as destination_cleanup_exc:
-            job_log(job_id, f"Could not clean failed destination containers: {destination_cleanup_exc}")
-        cleanup_destination_image(job_id, plan)
-        if source_was_running and source_stopped and plan.get("restart_source_on_failure", True):
+        cleanup_confirmed = False
+        if not commit_attempted:
             try:
-                client.start_container(source_id)
-                job_log(job_id, "Source container restarted automatically after failure")
-            except Exception as restart_exc:
-                job_log(job_id, f"Automatic source restart failed: {restart_exc}")
-        update_job(
-            job_id,
-            status="failed",
-            phase="failed",
-            error=str(exc),
-            completed_at=utc_now(),
-        )
+                result = destination_call(plan, "/peer/job/cleanup", {"job_id": job_id}, timeout=TRANSFER_TIMEOUT)
+                cleanup_confirmed = bool(result.get("ok"))
+                if not cleanup_confirmed:
+                    job_log(job_id, f"Destination cleanup incomplete: {result.get('errors')}")
+            except Exception as cleanup_exc:
+                job_log(job_id, f"Destination cleanup unconfirmed: {cleanup_exc}")
+        recovery_required = commit_attempted or not cleanup_confirmed
+        if cleanup_confirmed:
+            cleanup_destination_image(job_id, plan)
+            latest = load_job(job_id)
+            if latest.get("source_stop_intent"):
+                try:
+                    if plan.get("restart_source_on_failure", True):
+                        client.set_restart_policy(source_id, latest.get("source_restart_policy") or {"Name": "no"})
+                        if source_was_running:
+                            client.start_container(source_id)
+                except Exception as restart_exc:
+                    recovery_required = True
+                    job_log(job_id, f"Source recovery failed: {restart_exc}")
+        if recovery_required:
+            job_log(job_id, "Manual recovery required; source was not automatically restarted while destination state was uncertain")
+        update_job(job_id, status="recovery_required" if recovery_required else "failed",
+                   phase="recovery_required" if recovery_required else "failed",
+                   error=str(exc), completed_at=utc_now())
         job_log(job_id, f"Migration failed: {exc}")
 
 
@@ -2715,7 +3040,7 @@ def start_local_migration(plan: dict[str, Any]) -> dict[str, Any]:
     if int(destination_status.get("migration_protocol_version") or 0) != MIGRATION_PROTOCOL_VERSION:
         raise AppError(
             "The destination migration agent is not compatible with this release. "
-            "Install version 0.0.1 on both Unraid servers before starting another job.",
+            "Install the same updated beta on both Unraid servers before starting another job.",
             409,
         )
     if plan.get("image_mode", "pull_source") not in {
@@ -2733,19 +3058,8 @@ def start_local_migration(plan: dict[str, Any]) -> dict[str, Any]:
     # repeated API submissions. This is especially important because each job
     # can pull/load an image and stop the source container.
     with MIGRATION_START_LOCK:
-        for existing in list_jobs():
-            if existing.get("status") not in {"queued", "running"}:
-                continue
-            existing_plan = existing.get("plan") or {}
-            same_source = str(existing_plan.get("container_id") or "") == str(plan.get("container_id") or "")
-            same_destination = str(existing_plan.get("destination_server_id") or "") == str(plan.get("destination_server_id") or "")
-            same_name = str(existing_plan.get("destination_name") or "") == str(plan.get("destination_name") or "")
-            if same_source and same_destination and same_name:
-                raise AppError(
-                    f"A migration for this container is already active (job {existing.get('id')}). "
-                    "Open the existing job instead of starting another.",
-                    409,
-                )
+        if active_source_job() or active_destination_transaction():
+            raise AppError("This server is already participating in a migration or needs recovery", 409)
         job = create_job(plan)
     thread = threading.Thread(target=migration_worker, args=(job["id"],), daemon=True, name=f"migration-{job['id'][:8]}")
     JOB_THREADS[job["id"]] = thread
@@ -2754,16 +3068,278 @@ def start_local_migration(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def rollback_job(job_id: str) -> dict[str, Any]:
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            raise AppError("Server has another active migration or needs recovery", 409)
+        return _rollback_job_locked(job_id)
+
+
+def _rollback_job_locked(job_id: str) -> dict[str, Any]:
     job = load_job(job_id)
-    plan = job["plan"]
+    plan = {**job["plan"], "_job_id": job_id}
+    if job.get("status") != "completed":
+        raise AppError("Only a completed migration can be rolled back", 409)
     if not plan.get("keep_source_container", True):
         raise AppError("The source container definition was removed, so automatic rollback is unavailable", 409)
     destination_id = job.get("destination_container_id")
-    if destination_id:
-        destination_call(plan, "/peer/container/action", {"container_id": destination_id, "action": "stop"})
-    DockerClient().start_container(plan["container_id"])
+    if not destination_id:
+        raise AppError("Destination container identity is unavailable", 409)
+    result = destination_call(plan, "/peer/container/action", {"container_id": destination_id, "action": "stop"})
+    if not result.get("ok"):
+        raise AppError("Destination stop was not confirmed; source remains stopped", 409)
+    client = DockerClient()
+    client.set_restart_policy(plan["container_id"], job.get("source_restart_policy") or {"Name": "no"})
+    client.start_container(plan["container_id"])
     job_log(job_id, "Rollback performed: destination stopped and source restarted")
     return update_job(job_id, status="rolled_back", phase="rolled_back", completed_at=utc_now())
+
+
+# ---------- persistent destination transaction ----------
+
+def transaction_path(job_id: str) -> Path:
+    try:
+        if str(uuid.UUID(job_id)) != job_id:
+            raise ValueError()
+    except (ValueError, AttributeError):
+        raise AppError("Invalid migration transaction ID", 400)
+    return DATA_DIR / "transactions" / job_id / "journal.json"
+
+
+def read_transaction(job_id: str) -> dict[str, Any] | None:
+    path = transaction_path(job_id)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_transaction(tx: dict[str, Any]) -> None:
+    path = transaction_path(tx["job_id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    atomic_write_json(path, tx)
+
+
+def active_destination_transaction() -> bool:
+    for path in (DATA_DIR / "transactions").glob("*/journal.json"):
+        tx = json.loads(path.read_text(encoding="utf-8"))
+        if tx["status"] not in {"committed", "aborted", "rolled_back"}:
+            return True
+    return False
+
+
+def active_source_job() -> bool:
+    if any(job.get("status") in {"queued", "running", "recovery_required"} for job in list_jobs()):
+        return True
+    for path in JOBS_DIR.glob("*.json"):
+        if json.loads(path.read_text(encoding="utf-8")).get("status") in {"queued", "running", "recovery_required"}:
+            return True
+    return False
+
+
+def reserve_destination(job_id: str, peer_id: str) -> dict[str, Any]:
+    existing = read_transaction(job_id)
+    if existing:
+        if existing["peer_id"] != peer_id or existing["status"] != "reserved":
+            raise AppError("Migration reservation is no longer available", 409)
+        return existing
+    if active_destination_transaction() or active_source_job():
+        raise AppError("This server is already participating in a migration", 409)
+    tx = {"job_id": job_id, "peer_id": peer_id, "status": "reserved",
+          "storage": [], "container": None, "template": None}
+    write_transaction(tx)
+    return tx
+
+
+def copy_snapshot(source: Path, target: Path) -> None:
+    if source.is_symlink() or not (source.is_file() or source.is_dir()):
+        raise AppError(f"Unsupported backup path: {source}", 409)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+        args = [str(source) + "/", str(target) + "/"]
+    else:
+        args = [str(source), str(target)]
+    subprocess.run(["rsync", "-aHAX", "--numeric-ids", "--fsync", "--"] + args,
+                   check=True, timeout=TRANSFER_TIMEOUT)
+
+
+def paths_overlap(a: Path, b: Path) -> bool:
+    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    # Unraid user shares and physical disk/pool paths can alias the same files.
+    mount_root = HOST_PREFIX / "mnt"
+    if a.is_relative_to(mount_root) and b.is_relative_to(mount_root):
+        ap = a.relative_to(mount_root).parts
+        bp = b.relative_to(mount_root).parts
+        if len(ap) > 1 and len(bp) > 1 and ap[0] != bp[0]:
+            aa, bb = ap[1:], bp[1:]
+            return aa[:len(bb)] == bb or bb[:len(aa)] == aa
+    return False
+
+
+def inspect_destination_storage(plan, client, existing):
+    existing_id = str((existing or {}).get("Id") or "") if plan.get("destination_name_policy") == "replace" and plan.get("destination_name_replace_confirmed") else ""
+    if existing_id and is_self_container(existing_id):
+        raise AppError("Cannot replace the migration agent", 409)
+    paths = []
+    entries = []
+    for group in storage_groups(plan):
+        mapping = group[0]
+        if mapping.get("existing_policy") == "skip":
+            continue
+        if mapping.get("type") == "volume":
+            volume = client.inspect_volume(str(mapping["destination_volume"]))
+            if volume is None:
+                entries.append({"volume": str(mapping["destination_volume"]), "new_volume": True})
+                continue
+            path = str(volume["Mountpoint"])
+            if volume.get("Driver", "local") != "local" or volume.get("Options"):
+                raise AppError("Nonstandard destination volume cannot be safely backed up", 409)
+        elif mapping.get("type") == "bind":
+            path = str(mapping["destination_path"])
+        else:
+            continue
+        local = host_to_local(path)
+        assert_no_nested_mounts(local)
+        if local.exists() and local.is_file() != bool(mapping.get("is_file")):
+            raise AppError("Destination file/directory type differs from source", 409)
+        if any(paths_overlap(local, other) for other in paths):
+            raise AppError("Overlapping destination storage paths are not safe", 409)
+        paths.append(local)
+        if local.exists() and not (local.is_dir() or local.is_file()):
+            raise AppError("Destination must be a regular file or directory", 409)
+        entries.append({"path": path, "exists": local.exists(),
+                              "is_file": local.is_file(), "ready": False})
+    for item in client.containers():
+        cid = str(item.get("Id") or "")
+        if cid == existing_id:
+            continue
+        inspect = client.inspect_container(cid)
+        for mount in inspect.get("Mounts") or []:
+            source = str(mount.get("Source") or "")
+            target = str(mount.get("Destination") or "")
+            if (is_self_container(cid) or agent_inspect(inspect)) and (source, target) in {("/mnt", "/host/mnt"), ("/var/lib/docker/volumes", "/host/var/lib/docker/volumes")}:
+                # These are the agent's broad storage access mounts, not application data.
+                continue
+            if source.startswith("/") and any(paths_overlap(HOST_PREFIX / source.lstrip("/"), p) for p in paths):
+                raise AppError(f"Destination storage conflict: {container_summary(item)['name']} mounts {source} -> {target}; conflicts with {next(p for p in paths if paths_overlap(HOST_PREFIX / source.lstrip('/'), p))}", 409)
+    destination_template_path(str(plan.get("destination_name") or plan.get("container_name") or ""))
+    return entries
+
+
+def backup_destination(tx: dict[str, Any], plan: dict[str, Any]) -> None:
+    if tx["status"] != "reserved":
+        raise AppError("Destination transaction has already been prepared", 409)
+    client = DockerClient()
+    existing = find_container_by_name(str(plan.get("destination_name") or ""))
+    existing_id = str((existing or {}).get("Id") or "")
+    tx["storage"] = inspect_destination_storage(plan, client, existing)
+    if existing_id:
+        if is_self_container(existing_id):
+            raise AppError("Cannot replace the migration agent", 409)
+        if plan.get("destination_name_policy") != "replace" or not plan.get("destination_name_replace_confirmed"):
+            raise AppError("Destination container replacement was not confirmed", 409)
+        inspect = client.inspect_container(existing_id)
+        tx["container"] = {"id": existing_id, "name": str(plan["destination_name"]),
+                           "backup_name": "vfe-backup-" + tx["job_id"],
+                           "running": bool((inspect.get("State") or {}).get("Running")),
+                           "restart_policy": (inspect.get("HostConfig") or {}).get("RestartPolicy") or {"Name": "no"}}
+    tx["destination_name"] = str(plan["destination_name"])
+    tx["status"] = "backing_up"
+    write_transaction(tx)
+    if tx["container"]:
+        old = tx["container"]
+        client.set_restart_policy(old["id"], {"Name": "no", "MaximumRetryCount": 0})
+        if old["running"]:
+            client.stop_container(old["id"])
+        client.rename_container(old["id"], old["backup_name"])
+    backup_dir = transaction_path(tx["job_id"]).parent
+    for i, entry in enumerate(tx["storage"]):
+        if entry.get("new_volume"):
+            continue
+        if entry["exists"]:
+            snapshot = backup_dir / ("storage-" + str(i))
+            copy_snapshot(host_to_local(entry["path"]), snapshot)
+            entry["snapshot"] = str(snapshot)
+        entry["ready"] = True
+        write_transaction(tx)
+    template = destination_template_path(str(plan["destination_name"]))
+    tx["template"] = {"name": str(plan["destination_name"]), "exists": template.exists()}
+    if template.exists():
+        snapshot = backup_dir / "template.xml"
+        copy_snapshot(template, snapshot)
+        tx["template"]["snapshot"] = str(snapshot)
+    # No storage writes until every backup is complete and the journal is persisted.
+    tx["status"] = "prepared"
+    write_transaction(tx)
+
+
+def restore_destination(tx: dict[str, Any]) -> None:
+    if tx.get("restore_storage") or tx["status"] == "prepared":
+        tx["restore_storage"] = True
+        write_transaction(tx)
+        for entry in reversed(tx["storage"]):
+            if entry.get("restored"):
+                continue
+            if entry.get("new_volume"):
+                client = DockerClient()
+                volume = client.inspect_volume(entry["volume"])
+                if volume:
+                    if (volume.get("Labels") or {}).get("com.unraid.migrator.job_id") != tx["job_id"]:
+                        raise AppError("Refusing to remove a volume not owned by this migration", 409)
+                    if not client.remove_volume(entry["volume"]):
+                        raise AppError("Could not remove migration-created volume", 409)
+            elif entry.get("ready"):
+                local = host_to_local(entry["path"])
+                assert_no_nested_mounts(local)
+                if local.is_file():
+                    local.unlink()
+                elif local.is_dir():
+                    if entry["exists"] and not entry["is_file"]:
+                        clear_destination_path(entry["path"])
+                    else:
+                        shutil.rmtree(local)
+                if entry["exists"]:
+                    copy_snapshot(Path(entry["snapshot"]), local)
+            entry["restored"] = True
+            write_transaction(tx)
+        template = tx.get("template")
+        if template:
+            target = destination_template_path(template["name"])
+            if template["exists"]:
+                save_unraid_template(template["name"], Path(template["snapshot"]).read_text(encoding="utf-8"))
+            else:
+                target.unlink(missing_ok=True)
+    if tx.get("container"):
+        old = tx["container"]
+        client = DockerClient()
+        inspect = client.inspect_container(old["id"])
+        if str(inspect.get("Name") or "").lstrip("/") != old["name"]:
+            client.rename_container(old["id"], old["name"])
+        client.set_restart_policy(old["id"], old["restart_policy"])
+        if old["running"]:
+            client.start_container(old["id"])
+    tx["status"] = "aborted"
+    write_transaction(tx)
+
+
+def wait_for_destination_health(plan: dict[str, Any], container_id: str) -> dict[str, Any]:
+    deadline = time.monotonic() + HEALTH_TIMEOUT
+    stable_since = None
+    while time.monotonic() < deadline:
+        result = destination_call(plan, "/peer/container/validate", {"container_id": container_id})
+        if not result.get("running") or result.get("health") == "unhealthy":
+            raise AppError("Destination container is not running or is unhealthy", 500)
+        if int(result.get("restart_count") or 0) > 0:
+            raise AppError("Destination container restarted during validation", 500)
+        if result.get("health") in {None, "", "healthy"}:
+            stable_since = stable_since if stable_since is not None else time.monotonic()
+            if time.monotonic() - stable_since >= HEALTH_STABLE_SECONDS:
+                return result
+        else:
+            stable_since = None
+        time.sleep(2)
+    raise AppError("Destination did not become healthy within the configured timeout", 504)
 
 
 # ---------- HTTP handler ----------
@@ -2848,7 +3424,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/healthz":
                 self._json(200, {"ok": True, "version": APP_VERSION})
                 return
-            if path in {"/", "/app.js", "/style.css"}:
+            if path in {"/", "/app.js", "/style.css", "/icons/icon-source.svg", "/icons/icon-64.png"}:
                 self._serve_static(path)
                 return
             if path.startswith("/peer/"):
@@ -2969,12 +3545,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"server": public_server_info(state), "secret": shared_secret})
                 return
             if path == "/peer/image/load":
-                self._handle_peer_image_load(path)
-                return
+                raise AppError("Legacy image upload is disabled; upgrade both agents", 410)
             if path.startswith("/peer/"):
                 body, payload = self._read_json(max_bytes=8 * 1024 * 1024)
                 peer = verify_peer_request(self, body, path)
-                self._handle_peer_post(path, payload, peer)
+                with MIGRATION_START_LOCK:
+                    self._handle_peer_post(path, payload, peer)
                 return
 
             self._require_session(csrf=True)
@@ -3004,6 +3580,12 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 save_state(state)
                 self._json(200, {"peer": {key: value for key, value in state["peers"][remote["server_id"]].items() if key != "secret"}})
+            elif path == "/api/jobs/delete-history":
+                self._json(200, delete_history_jobs(payload.get("category"), payload.get("job_ids")))
+            elif path == "/api/jobs/clear-logs":
+                raise AppError("Use the new status-specific history deletion controls", 409)
+            elif path == "/api/image/check":
+                self._json(200, check_images_on_servers(payload))
             elif path == "/api/preflight":
                 destination_id = str(payload.get("destination_server_id") or "")
                 local_id = load_state()["server_id"]
@@ -3056,23 +3638,101 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": str(exc)})
 
     def _handle_peer_post(self, path: str, payload: dict[str, Any], peer: dict[str, Any]) -> None:
-        if path == "/peer/preflight":
+        job_id = str(payload.get("job_id") or "")
+        peer_id = self.headers.get("X-Migrator-Peer", "")
+        if path == "/peer/job/reserve":
+            reserve_destination(job_id, peer_id)
+            self._json(200, {"ok": True})
+            return
+        guarded = {"/peer/storage/prepare", "/peer/rsync/start", "/peer/rsync/stop",
+                   "/peer/image/transfer/start", "/peer/image/transfer/load",
+                   "/peer/image/ensure", "/peer/image/status", "/peer/container/create",
+                   "/peer/container/validate", "/peer/template/save", "/peer/job/commit",
+                   "/peer/job/cleanup", "/peer/container/action", "/peer/image/cleanup"}
+        tx = None
+        if path in guarded:
+            tx = read_transaction(job_id)
+            if tx is None:
+                if path == "/peer/job/cleanup":
+                    # Tombstone prevents a delayed reserve from opening this job again.
+                    write_transaction({"job_id": job_id, "peer_id": peer_id, "status": "aborted",
+                                       "storage": [], "container": None, "template": None})
+                    self._json(200, {"ok": True, "removed_containers": []})
+                    return
+                raise AppError("Destination transaction is not reserved", 409)
+            if tx["peer_id"] != peer_id:
+                raise AppError("Destination transaction belongs to another peer", 403)
+            if tx["status"] in {"committed", "aborted", "rolled_back"}:
+                if (path == "/peer/job/commit" and tx["status"] == "committed") or (path == "/peer/job/cleanup" and tx["status"] == "aborted"):
+                    self._json(200, {"ok": True})
+                    return
+                if not ((path == "/peer/container/action" and tx["status"] in {"committed", "rolled_back"})
+                        or (path == "/peer/image/cleanup" and tx["status"] == "aborted")):
+                    raise AppError("Destination transaction is already closed", 409)
+            if tx["status"] in {"aborting", "backing_up"} and path != "/peer/job/cleanup":
+                raise AppError("Destination transaction must be recovered before further operations", 409)
+        if path == "/peer/job/commit":
+            if tx["status"] != "prepared" or not tx.get("destination_container_id") or tx.get("file_receiver") or ACTIVE_RSYNC:
+                raise AppError("Destination transaction is not prepared", 409)
+            inspect = DockerClient().inspect_container(tx["destination_container_id"])
+            state = inspect.get("State") or {}
+            if not state.get("Running") or (state.get("Health") or {}).get("Status") in {"unhealthy", "starting"} or int(inspect.get("RestartCount") or 0) > 0:
+                raise AppError("Destination is no longer ready; refusing commit", 409)
+            tx["status"] = "committed"
+            write_transaction(tx)
+            self._json(200, {"ok": True})
+        elif path == "/peer/image/source-check":
+            self._json(200, source_image_status(payload))
+        elif path == "/peer/image/check":
+            self._json(200, image_availability(payload))
+        elif path == "/peer/preflight":
             self._json(200, destination_preflight(payload))
         elif path == "/peer/storage/prepare":
+            preflight = destination_preflight(payload)
+            if not preflight["ok"]:
+                raise AppError("Destination preflight changed: " + "; ".join(i["message"] for i in preflight["issues"]), 409)
+            backup_destination(tx, payload)
             ensure_destination_network(payload)
-            removed_container_id = apply_destination_container_policy(payload)
-            self._json(200, {"mounts": prepare_destination_storage(payload), "removed_container_id": removed_container_id})
+            mounts = prepare_destination_storage(payload, transactional=True)
+            tx["prepared_mounts"] = mounts
+            write_transaction(tx)
+            self._json(200, {"mounts": mounts, "removed_container_id": ""})
         elif path == "/peer/rsync/start":
+            if tx["status"] != "prepared" or not any(
+                m.get("transfer_data", True) and m["destination_path"] == payload.get("destination_path")
+                and bool(m.get("is_file")) == bool(payload.get("is_file"))
+                for m in tx.get("prepared_mounts", [])
+            ):
+                raise AppError("Rsync target was not prepared for this migration", 409)
             source_ip = peer.get("lan_ip") or self.client_address[0]
-            result = start_rsync_daemon(
-                str(payload.get("job_id") or "job"),
-                str(payload.get("destination_path") or ""),
-                source_ip,
-                bool(payload.get("is_file")),
-            )
+            destination = str(payload["destination_path"])
+            if payload.get("is_file"):
+                # Do not expose the target file's parent and unrelated siblings over rsync.
+                local = host_to_local(destination)
+                if tx.get("file_receiver") or ACTIVE_RSYNC:
+                    raise AppError("Previous file receiver has not been closed", 409)
+                staging = transaction_path(job_id).parent / "file-staging" / uuid.uuid4().hex / local.name
+                tx["file_receiver"] = {"destination": destination, "staging": str(staging)}
+                write_transaction(tx)
+                result = start_rsync_daemon_for_local_path(job_id, staging, source_ip, is_file=True)
+            else:
+                result = start_rsync_daemon(job_id, destination, source_ip, False)
             self._json(200, result)
         elif path == "/peer/rsync/stop":
-            stop_rsync_daemon(str(payload.get("job_id") or ""))
+            stop_rsync_daemon(job_id)
+            receiver = tx.get("file_receiver")
+            if receiver:
+                staging = Path(receiver["staging"])
+                if payload.get("complete"):
+                    if not staging.is_file() or staging.is_symlink():
+                        raise AppError("Transferred file is missing or unsafe", 409)
+                    target = host_to_local(receiver["destination"])
+                    if target.exists() and not target.is_file():
+                        raise AppError("Destination file path is no longer a regular file", 409)
+                    copy_snapshot(staging, target)
+                shutil.rmtree(staging.parent, ignore_errors=True)
+                tx["file_receiver"] = None
+                write_transaction(tx)
             self._json(200, {"ok": True})
         elif path == "/peer/image/transfer/start":
             source_ip = peer.get("lan_ip") or self.client_address[0]
@@ -3096,6 +3756,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/peer/image/status":
             self._json(200, _image_task_snapshot(str(payload.get("task_id") or "")))
         elif path == "/peer/image/cleanup":
+            if tx["status"] != "aborted" or active_destination_transaction() or active_source_job():
+                raise AppError("Image cleanup is unsafe while another migration is active", 409)
             image = str(payload.get("image") or "")
             image_id = str(payload.get("image_id") or "")
             if not image_id:
@@ -3105,9 +3767,13 @@ class Handler(BaseHTTPRequestHandler):
             job_id = str(payload.get("job_id") or "").strip()
             if not job_id:
                 raise AppError("Migration job ID is required", 400)
+            if tx["status"] != "prepared":
+                raise AppError("Destination transaction is not prepared", 409)
             plan = payload["plan"]
+            if plan.get("destination_name") != tx.get("destination_name"):
+                raise AppError("Container name differs from the reserved destination", 409)
             source_inspect = payload["source_inspect"]
-            prepared_mounts = payload["prepared_mounts"]
+            prepared_mounts = tx.get("prepared_mounts") or []
             ensure_destination_network(plan)
             create_payload = build_container_payload(source_inspect, plan, prepared_mounts)
             labels = create_payload.setdefault("Labels", {})
@@ -3118,7 +3784,7 @@ class Handler(BaseHTTPRequestHandler):
             client = DockerClient()
             name_conflict = find_container_by_name(str(plan.get("destination_name") or ""))
             if name_conflict and str((name_conflict.get("Labels") or {}).get("com.unraid.migrator.job_id") or "") != job_id:
-                apply_destination_container_policy(plan)
+                raise AppError("Destination name was claimed after preparation", 409)
 
             existing = client.containers_with_label("com.unraid.migrator.job_id", job_id)
             if existing:
@@ -3133,10 +3799,14 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                         raise AppError(f"Destination container start failed: {exc}", getattr(exc, "status", 500)) from exc
+                tx["destination_container_id"] = container_id
+                write_transaction(tx)
                 self._json(200, {"container_id": container_id, "reused": True})
                 return
 
             container_id = client.create_container(plan["destination_name"], create_payload)
+            tx["destination_container_id"] = container_id
+            write_transaction(tx)
             try:
                 client.start_container(container_id)
             except Exception as exc:
@@ -3157,6 +3827,10 @@ class Handler(BaseHTTPRequestHandler):
             job_id = str(payload.get("job_id") or "").strip()
             if not job_id:
                 raise AppError("Migration job ID is required", 400)
+            tx["restore_storage"] = bool(tx.get("restore_storage") or tx["status"] == "prepared")
+            tx["status"] = "aborting"
+            write_transaction(tx)
+            stop_rsync_daemon(job_id)
             client = DockerClient()
             removed: list[str] = []
             errors: list[str] = []
@@ -3164,16 +3838,26 @@ class Handler(BaseHTTPRequestHandler):
                 container_id = str(item.get("Id") or "")
                 try:
                     inspect = client.inspect_container(container_id)
+                    client.set_restart_policy(container_id, {"Name": "no", "MaximumRetryCount": 0})
                     if bool((inspect.get("State") or {}).get("Running")):
                         client.stop_container(container_id)
                     client.remove_container(container_id)
                     removed.append(container_id)
                 except Exception as exc:
                     errors.append(f"{container_id[:12]}: {exc}")
+            stop_rsync_daemon(job_id)
+            if not errors:
+                try:
+                    restore_destination(tx)
+                except Exception as exc:
+                    errors.append(f"Destination restoration failed: {exc}")
             incoming = incoming_image_path(job_id)
             shutil.rmtree(incoming.parent, ignore_errors=True)
+            shutil.rmtree(transaction_path(job_id).parent / "file-staging", ignore_errors=True)
             self._json(200, {"ok": not errors, "removed_containers": removed, "errors": errors})
         elif path == "/peer/container/validate":
+            if tx["status"] != "prepared" or payload.get("container_id") != tx.get("destination_container_id"):
+                raise AppError("Container does not belong to the transaction", 409)
             inspect = DockerClient().inspect_container(str(payload.get("container_id") or ""))
             state = inspect.get("State") or {}
             self._json(
@@ -3188,14 +3872,26 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/peer/container/action":
             container_id = str(payload.get("container_id") or "")
             action = str(payload.get("action") or "")
+            if tx["status"] not in {"committed", "rolled_back"} or tx.get("destination_container_id") != container_id or action != "stop":
+                raise AppError("Container action does not belong to a committed migration", 409)
+            if active_destination_transaction() or active_source_job():
+                raise AppError("Server has another active migration", 409)
             if action == "stop":
-                DockerClient().stop_container(container_id)
+                client = DockerClient()
+                client.set_restart_policy(container_id, {"Name": "no", "MaximumRetryCount": 0})
+                client.stop_container(container_id)
+                if (client.inspect_container(container_id).get("State") or {}).get("Running"):
+                    raise AppError("Destination is still running", 409)
+                tx["status"] = "rolled_back"
+                write_transaction(tx)
             elif action == "start":
                 DockerClient().start_container(container_id)
             else:
                 raise AppError("Unsupported peer container action", 400)
             self._json(200, {"ok": True})
         elif path == "/peer/template/save":
+            if tx["status"] != "prepared" or payload.get("container_name") != tx.get("destination_name"):
+                raise AppError("Template does not belong to the transaction", 409)
             filename = save_unraid_template(str(payload["container_name"]), str(payload["xml"]))
             self._json(200, {"filename": filename})
         elif path == "/peer/migrations/start":
@@ -3351,34 +4047,27 @@ def recover_interrupted_jobs() -> None:
         if job.get("status") not in {"queued", "running"}:
             continue
         job_id = job["id"]
-        plan = job.get("plan") or {}
-        recovery_notes: list[str] = []
-        if plan.get("destination_server_id"):
+        plan = {**(job.get("plan") or {}), "_job_id": job_id}
+        confirmed = False
+        if not job.get("commit_attempted") and plan.get("destination_server_id"):
             try:
-                result = destination_call(
-                    plan,
-                    "/peer/job/cleanup",
-                    {"job_id": job_id, "destination_name": str(plan.get("destination_name") or "")},
-                    timeout=max(30, PEER_TIMEOUT),
-                )
-                if result.get("removed_containers"):
-                    recovery_notes.append("failed destination removed")
+                result = destination_call(plan, "/peer/job/cleanup", {"job_id": job_id}, timeout=TRANSFER_TIMEOUT)
+                confirmed = bool(result.get("ok"))
             except Exception as exc:
-                recovery_notes.append(f"destination cleanup failed: {exc}")
+                job_log(job_id, f"Destination cleanup unconfirmed: {exc}")
+        if confirmed and job.get("source_stop_intent"):
             try:
-                cleanup_destination_image(job_id, plan)
+                if plan.get("restart_source_on_failure", True):
+                    client = DockerClient()
+                    client.set_restart_policy(plan["container_id"], job.get("source_restart_policy") or {"Name": "no"})
+                    if job.get("source_was_running"):
+                        client.start_container(plan["container_id"])
             except Exception as exc:
-                recovery_notes.append(f"image cleanup failed: {exc}")
-        if job.get("source_stopped") and job.get("source_was_running") and plan.get("restart_source_on_failure", True):
-            try:
-                DockerClient().start_container(str(plan.get("container_id") or ""))
-                recovery_notes.append("source restarted")
-            except Exception as exc:
-                recovery_notes.append(f"source restart failed: {exc}")
-        message = "Agent restarted during an active migration"
-        if recovery_notes:
-            message += "; " + "; ".join(recovery_notes)
-        update_job(job_id, status="failed", phase="interrupted", error=message, completed_at=utc_now())
+                confirmed = False
+                job_log(job_id, f"Source recovery failed: {exc}")
+        status = "failed" if confirmed else "recovery_required"
+        message = "Agent restarted during migration; destination cleanup confirmed" if confirmed else "Agent restarted during migration; manual recovery required"
+        update_job(job_id, status=status, phase=status, error=message, completed_at=utc_now())
         job_log(job_id, message)
 
 

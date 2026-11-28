@@ -283,8 +283,8 @@ class MigratorTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("rsync"), "rsync is not installed")
     def test_rsync_transfer_integration(self):
-        source = m.HOST_PREFIX / "mnt" / "source"
-        destination = m.HOST_PREFIX / "mnt" / "destination"
+        source = m.HOST_PREFIX / "mnt" / "user" / "source"
+        destination = m.HOST_PREFIX / "mnt" / "user" / "destination"
         (source / "sub").mkdir(parents=True)
         destination.mkdir(parents=True)
         (source / "one.txt").write_text("one", encoding="utf-8")
@@ -294,9 +294,9 @@ class MigratorTests(unittest.TestCase):
         port = probe.getsockname()[1]
         probe.close()
         with patch.object(m, "RSYNC_PORT", port):
-            receiver = m.start_rsync_daemon("integration", "/mnt/destination", "127.0.0.1")
+            receiver = m.start_rsync_daemon("integration", "/mnt/user/destination", "127.0.0.1")
             try:
-                m.run_rsync("/mnt/source", receiver, "127.0.0.1", final_pass=True)
+                m.run_rsync("/mnt/user/source", receiver, "127.0.0.1", final_pass=True)
             finally:
                 m.stop_rsync_daemon("integration")
         self.assertEqual((destination / "one.txt").read_text(encoding="utf-8"), "one")
@@ -535,6 +535,7 @@ class MigratorTests(unittest.TestCase):
         plan = {"destination_server_id": peer_id, "source_image_id": image_id}
 
         with patch.object(m, "DockerClient", FakeDocker), \
+             patch.object(m.shutil, "which", return_value=None), \
              patch.object(m, "destination_call", side_effect=fake_destination_call), \
              patch.object(m, "run_rsync_local_path") as rsync_mock:
             result = m.transfer_image_to_peer(job["id"], plan)
@@ -563,7 +564,7 @@ class MigratorTests(unittest.TestCase):
                 self.assert_source = source
                 type(self).loaded = True
 
-        with patch.object(m, "DockerClient", FakeDocker):
+        with patch.object(m, "DockerClient", FakeDocker), patch.object(m.shutil, "which", return_value=None):
             result = m.load_transferred_image(job_id, image_id, expected_hash, len(b"docker-image"))
 
         self.assertEqual(result["image_id"], image_id)

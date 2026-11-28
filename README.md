@@ -1,18 +1,19 @@
 # VFE Docker Unraid Migrator
 
-**Initial public release: 0.0.1**
+**Version 0.0.2 — safety and stability**
 
 Move a Docker container and its persistent data between two paired Unraid servers over a trusted LAN. Install the same agent on **both** servers.
 
-## Install using Unraid Docker Web UI (no terminal required)
+## Install from GitHub — one XML file, no terminal required
 
-The image must first be published by the GitHub Actions workflow. Once public, go to **Unraid → Docker → Add Container** (enable Advanced View only if your Unraid version requires it). Enter the settings from [INSTALL-UNRAID.md](INSTALL-UNRAID.md), and click **Apply**. The image will download from GHCR automatically.
+After the v0.0.2 release image is published publicly on GHCR:
 
-**Repository/image:** `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.1`
+1. Download [my-vfe-docker-unraid-migrator.xml](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.2/templates/my-vfe-docker-unraid-migrator.xml) from GitHub (or use the [template in this source tree](templates/my-vfe-docker-unraid-migrator.xml)).
+2. In the Unraid File Manager, upload the XML to `/boot/config/plugins/dockerMan/templates-user/` on each server. Keep its filename unchanged.
+3. Open **Docker → Add Container → Template**, select **vfe-docker-unraid-migrator** under User templates, enter a unique Web Password, verify the paths and click **Apply**.
+4. Unraid pulls `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2` automatically and starts the application. Open `http://YOUR-UNRAID-IP:8210`, configure the LAN IPs and pair the servers.
 
-**Web UI:** `http://YOUR-UNRAID-IP:8210`
-
-A ready-made Docker XML template is supplied in [`templates/vfe-docker-unraid-migrator.xml`](templates/vfe-docker-unraid-migrator.xml); refer to [INSTALL-UNRAID.md](INSTALL-UNRAID.md) for the supported template import and manual UI options. A GitHub source URL is not itself a Docker image.
+The XML contains all required mappings, variables and defaults. No Python files, Dockerfile, scripts, manual image build or additional downloads are required on Unraid. The prebuilt Docker image is downloaded automatically from GitHub Container Registry. See [INSTALL-UNRAID.md](INSTALL-UNRAID.md) for details.
 
 ## Capabilities
 
@@ -34,3 +35,32 @@ Do not expose the Web UI or transfer port directly to the internet. The Docker s
 - [Initial release changelog](CHANGELOG.md)
 
 License: MIT.
+
+## Safe migration in 0.0.2
+
+- One migration per participating server; reservations and backup journals survive agent restarts.
+- Destination images are prepared before the source is stopped. Existing destination files, named-volume contents and template XML are backed up before overwrite or replacement. Replaced destination containers are retained stopped under a `vfe-backup-<job-id>` name, with automatic restart disabled.
+- A successful cutover requires Docker health/readiness stabilization and a committed destination transaction. If cleanup or commit cannot be confirmed, the job becomes `recovery_required`; the source is not restarted automatically.
+- Upgrade **both agents** to protocol 7 before migrating. Read [RECOVERY.md](RECOVERY.md) before using replacement or rollback features.
+
+Release status: the 0.0.2 branch must pass CI and two-server integration tests before a release tag is published.
+
+## Beta testing (0.0.2-beta.1)
+
+The development branch CI publishes the beta tag only after syntax checks, tests and security scans pass. Download [the beta XML](templates/my-vfe-docker-unraid-migrator-beta.xml), upload it to the Unraid user templates directory, and select the beta container in Add Container. Set a unique password and Apply. Web UI port 8220, transfer port 8221, and separate beta appdata are preconfigured. Stop the production migrator on both hosts before using the beta; locks are not shared across versions. Test disposable workloads only. The beta does not change the stable tag or main branch. If GHCR is private, the owner must make the package public before anonymous Unraid pulls work.
+
+### Revised beta.1
+
+Update both agents together (protocol 8). The beta tag is intentionally reused for testing; force-update both hosts after CI succeeds. Image checks are advisory for authentication/network failures; identical local images are recommended. Duplicate identical storage mappings share a transfer. Docker sockets are optional and require explicit approval. Storage conflicts are reported before transfer and checked again before backup.
+
+Image discovery: every analyzed container displays its actual installed source image, size, matching destination image and per-method availability. Advanced tags are collapsed by default. Refresh checks before preflight after changing the image reference. Registry manifest checks do not guarantee architecture compatibility or eventual download permission.
+
+Image check troubleshooting: available methods are green, missing references red, and network/authentication problems amber. If a peer lacks the new discovery endpoint, the UI identifies that server and falls back to authenticated inventory checks where possible. Registry availability remains unverified on older destination agents; force-update both agents.
+
+### Branding and history logs
+
+The supplied VFE shield SVG and 64-pixel PNG are bundled in the WebUI. Migration history includes **Clear all logs**, which permanently clears stored messages for terminal jobs on the current agent while preserving job/rollback metadata and protecting active and recovery-required jobs. Repeat on the other server to clear its logs. Docker daemon stdout logs and transaction journals are not deleted.
+
+### Migration history deletion and Unraid Docker icon
+
+Delete failed log removes failed job records and logs. Delete completed / rolled back removes those terminal records; individual Delete is also available. Deleting completed records disables their automatic rollback from history. No container, appdata or destination transaction backup is removed. Active and recovery-required jobs remain protected. Delete on the source server that stores the record. For an existing Unraid container, edit it in Advanced View and set Icon URL to https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png then Apply; an image update alone may not replace the existing template or icon cache. The Docker image and both templates now include the icon metadata.

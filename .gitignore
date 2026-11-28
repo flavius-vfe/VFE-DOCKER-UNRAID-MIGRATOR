@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.log
+*.tar
+*.tar.gz
+data/
+appdata/
+jobs/
+transactions/
+state.json
+session.key
+rsync/
+tmp/
