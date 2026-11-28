@@ -535,6 +535,7 @@ class MigratorTests(unittest.TestCase):
         plan = {"destination_server_id": peer_id, "source_image_id": image_id}
 
         with patch.object(m, "DockerClient", FakeDocker), \
+             patch.object(m.shutil, "which", return_value=None), \
              patch.object(m, "destination_call", side_effect=fake_destination_call), \
              patch.object(m, "run_rsync_local_path") as rsync_mock:
             result = m.transfer_image_to_peer(job["id"], plan)
@@ -563,7 +564,7 @@ class MigratorTests(unittest.TestCase):
                 self.assert_source = source
                 type(self).loaded = True
 
-        with patch.object(m, "DockerClient", FakeDocker):
+        with patch.object(m, "DockerClient", FakeDocker), patch.object(m.shutil, "which", return_value=None):
             result = m.load_transferred_image(job_id, image_id, expected_hash, len(b"docker-image"))
 
         self.assertEqual(result["image_id"], image_id)

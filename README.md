@@ -44,3 +44,7 @@ License: MIT.
 - Upgrade **both agents** to protocol 7 before migrating. Read [RECOVERY.md](RECOVERY.md) before using replacement or rollback features.
 
 Release status: the 0.0.2 branch must pass CI and two-server integration tests before a release tag is published.
+
+## Beta testing (0.0.2-beta.1)
+
+The development branch CI publishes the beta tag only after syntax checks, tests and security scans pass. Download [the beta XML](templates/my-vfe-docker-unraid-migrator-beta.xml), upload it to the Unraid user templates directory, and select the beta container in Add Container. Set a unique password and Apply. Web UI port 8220, transfer port 8221, and separate beta appdata are preconfigured. Stop the production migrator on both hosts before using the beta; locks are not shared across versions. Test disposable workloads only. The beta does not change the stable tag or main branch. If GHCR is private, the owner must make the package public before anonymous Unraid pulls work.

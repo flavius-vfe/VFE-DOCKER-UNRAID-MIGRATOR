@@ -41,6 +41,8 @@ from xml.dom import minidom
 
 APP_NAME = "VFE Docker Unraid Migrator"
 APP_VERSION = "0.0.2"
+# The CI-built beta image sets this environment variable; stable defaults are unchanged.
+APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 7
 HEALTH_TIMEOUT = max(10, int(os.getenv("HEALTH_TIMEOUT", "120")))
 HEALTH_STABLE_SECONDS = max(3, int(os.getenv("HEALTH_STABLE_SECONDS", "15")))
@@ -894,7 +896,7 @@ def host_to_local(path: str) -> Path:
     parts = Path(normalized).parts
     if len(parts) <= 3 and len(parts) > 1 and parts[1] == "mnt":
         raise AppError("Refusing to migrate a whole Unraid disk or storage root", 409)
-    if "vfe-docker-unraid-migrator" in parts or any(part.startswith(".vfe-migration-") for part in parts):
+    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
         raise AppError("Refusing to migrate protected agent data", 409)
     if len(parts) == 4 and parts[1] == "mnt" and parts[-1] == "appdata":
         raise AppError("Refusing to migrate the entire appdata share", 409)

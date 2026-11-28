@@ -15,7 +15,8 @@ COPY app.py /app/app.py
 COPY web /app/web
 RUN chmod 0755 /app/app.py && python -m compileall -q /app
 
-ENV WEB_PORT=8210 \
+ENV VFE_BUILD_VERSION=${APP_VERSION} \
+    WEB_PORT=8210 \
     RSYNC_PORT=8211 \
     BIND_ADDRESS=0.0.0.0 \
     DOCKER_HOST=unix:///var/run/docker.sock \
