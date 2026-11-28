@@ -120,3 +120,7 @@ Restore group validates every member of a dated group manifest, stages exact ima
 ### Cross-server existing appdata recovery
 
 For missing destination containers, existing independent bind directories can now be explicitly approved for preservation and replacement. The exact path list must match at start and immediately before mutation. Existing containers, shared storage, unsafe paths and nonempty named volumes remain blocked. Original directories are renamed into unique adjacent recovery paths and shown in operation history; no merge is performed. Cross-server containers remain stopped with restart disabled. Group recovery still requires unused storage; it now repeats preflight after staging and rechecks runtime approval. Group automatic rollback remains pending.
+
+### Optional permanent deletion after cross-server recovery
+
+For missing cross-server containers with existing unused bind directories, choose Preserve (default safe option) or Delete existing data. Deletion requires typing DELETE ORIGINAL DATA, exact path approval and successful stopped-container recreation before cleanup. The original data remains available for rollback until the restore is committed; cleanup never triggers rollback after deletion begins. Cleanup failures are reported separately. The recovered container is not runtime-health-tested because it remains stopped. Backup archives are retained. Existing containers, shared storage and named volumes are not eligible for this deletion option.

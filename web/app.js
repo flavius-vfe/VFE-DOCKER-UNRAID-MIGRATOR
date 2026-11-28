@@ -990,7 +990,7 @@ function renderBackupOperations(jobs){
     const units=Number.isFinite(j.units_done)&&Number.isFinite(j.units_total)&&j.units_total>0;
     const title=(j.type==="restore"?"Restore":"Backup")+" · "+(j.container_name||(j.container_names||[]).join(", ")||"");
     const progress=active?(units?'<progress max="'+j.units_total+'" value="'+Math.max(0,Math.min(j.units_total,j.units_done))+'"></progress><small>'+escapeHtml(j.phase==="remote_transfer"?"Estimated transfer: "+j.units_done+"%":j.units_done+" / "+j.units_total+" items in phase")+'</small>':'<progress></progress><small>Working…</small>'):"";
-    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small><details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
+    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.deleted_original_paths||[]).map(p=>"Deleted original contents: "+p),...(j.cleanup_errors||[]),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small><details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
   }).join("")||'<p class="muted">No operation logs.</p>';
 }
 async function pollBackupOperations(){
@@ -1090,11 +1090,20 @@ async function restoreBackupVersion(id){
   try{
     const plan=await api("/api/restores/plan",{method:"POST",body:JSON.stringify(payload)});
     if(!confirm((plan.recreate?"Recreate missing container ":"Restore existing container ")+plan.container+"? Existing data will be preserved for rollback. Paths: "+plan.paths.join(", ")))return;
-    if(plan.cross_server&&plan.existing_paths?.length&&!confirm("Existing destination directories were found:\n"+plan.existing_paths.join("\n")+"\nPreserve each original directory beside its current path and restore the selected backup into the original location? No merge or deletion will be performed."))return;
+    let storagePolicy="preserve",deleteConfirmation="";
+    if(plan.cross_server&&plan.existing_paths?.length){
+      storagePolicy=await chooseRestoreStorage(plan.existing_paths);
+      if(!storagePolicy)return;
+      if(storagePolicy==="delete"){
+        const phrase=prompt("PERMANENT DATA DELETION\n\n"+plan.existing_paths.join("\n")+"\n\nThe original directories will be temporarily retained until the backup is restored and the stopped container is recreated. Then their previous contents will be permanently deleted. The restored container is not health-tested because cross-server recovery leaves it stopped. You cannot recover the previous contents through this restore job after deletion. The selected backup archive is retained.\n\nType DELETE ORIGINAL DATA to confirm:");
+        if(phrase!=="DELETE ORIGINAL DATA")return;
+        deleteConfirmation=phrase;
+      }
+    }
     if(plan.cross_server&&!confirm("Recover this backup on this server? The recovered container will remain STOPPED with Docker restart disabled. Disable Unraid autostart and confirm the original is offline before manually starting."))return;
     if(plan.recreate&&plan.socket&&!confirm("Reconnect the archived Docker socket mount? This grants host-level Docker control."))return;
     if(plan.recreate&&plan.modules&&!confirm("Reconnect the host kernel modules at /lib/modules as read-only? The modules are not restored from backup."))return;
-    const job=await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server,preserve_existing_paths:plan.cross_server?(plan.existing_paths||[]):[]})});
+    const job=await api("/api/restores/start",{method:"POST",body:JSON.stringify({...payload,confirmed:true,socket_confirmed:!!plan.socket,modules_confirmed:!!plan.modules,cross_server_confirmed:!!plan.cross_server,preserve_existing_paths:plan.cross_server?(plan.existing_paths||[]):[],existing_storage_policy:storagePolicy,delete_confirmation:deleteConfirmation})});
     trackedBackupId=job.id;
     backupSeenActive.add(job.id);
     flash("Restore started. Live status is displayed below.");
@@ -1140,4 +1149,38 @@ async function restoreBackupGroup(id){
     backupSeenActive.add(job.id);
     await loadBackupHistory();
   }catch(e){flash(e.message,"bad");}
+}
+
+function chooseRestoreStorage(paths){
+  return new Promise(resolve=>{
+    const dialog=document.createElement("dialog");
+    dialog.className="restore-storage-dialog";
+    const heading=document.createElement("h3");
+    heading.textContent="Existing destination storage detected";
+    const list=document.createElement("pre");
+    list.textContent=paths.join("\n");
+    const text=document.createElement("p");
+    text.textContent="Choose what to do with the previous appdata. Neither option merges directories.";
+    dialog.append(heading,list,text);
+    for(const [value,label,description] of [
+      ["preserve","Preserve existing data and restore backup","Recommended: retain the original directories for recovery."],
+      ["delete","Delete existing data and restore backup","Permanently remove the original directories after successful recreation. Additional confirmation required."],
+      ["","Cancel","Do not restore."]
+    ]){
+      const button=document.createElement("button");
+      button.type="button";
+      button.className=value==="delete"?"danger":value==="preserve"?"primary":"secondary";
+      button.textContent=label;
+      button.onclick=()=>{dialog.close();resolve(value);dialog.remove();};
+      const row=document.createElement("div");
+      row.append(button);
+      const note=document.createElement("p");
+      note.textContent=description;
+      row.append(note);
+      dialog.append(row);
+    }
+    dialog.addEventListener("cancel",()=>{resolve("");dialog.remove();});
+    document.body.append(dialog);
+    dialog.showModal();
+  });
 }

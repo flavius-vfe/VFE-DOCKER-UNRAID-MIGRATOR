@@ -4327,8 +4327,15 @@ def validate_restore_volume(client,name,source):
 
 def require_restore_storage_approval(payload,info,items):
     if not info.get("_restore_cross_server"):
+        if payload.get("existing_storage_policy","preserve")!="preserve":
+            raise AppError("Deletion is only supported for missing cross-server containers",409)
         return
     required=sorted(x["source"] for x in items if x["existed"] and not x.get("volume"))
+    policy=payload.get("existing_storage_policy","preserve")
+    if policy not in {"preserve","delete"}:
+        raise AppError("Invalid existing storage policy",400)
+    if policy=="delete" and (not required or payload.get("delete_confirmation")!="DELETE ORIGINAL DATA"):
+        raise AppError("Permanent deletion requires additional explicit confirmation",400)
     approved=payload.get("preserve_existing_paths",[])
     if not isinstance(approved,list) or not all(isinstance(x,str) for x in approved) or sorted(approved)!=required:
         raise AppError("Destination storage changed or existing directories were not explicitly approved: "+", ".join(required),409)
@@ -4504,6 +4511,41 @@ def rollback_restore_job(job):
     restore_runtime(job)
 
 
+def purge_restore_originals(job,client):
+    """Post-commit cleanup only; never roll back restored data after deletion starts."""
+    errors=[]
+    for entry in job["restore_entries"]:
+        if not entry["existed"] or entry.get("volume"):
+            continue
+        try:
+            local=host_to_local(entry["source"])
+            expected=".vfe-restore-original-"+job["id"]+"-"+entry["index"]
+            original=local.parent/expected
+            if entry["original"]!=expected or original.is_symlink() or not original.is_dir() or os.path.ismount(original):
+                raise AppError("Unsafe or missing original recovery directory",409)
+            assert_no_nested_mounts(original)
+            for c in client.containers():
+                info=client.inspect_container(c["Id"])
+                for mount in info.get("Mounts",[]):
+                    source=str(mount.get("Source") or "")
+                    if agent_inspect(info) and (source,mount.get("Destination")) in {("/mnt","/host/mnt"),("/var/lib/docker/volumes","/host/var/lib/docker/volumes")}:
+                        continue
+                    if source.startswith("/") and paths_overlap(original,HOST_PREFIX/source.lstrip("/")):
+                        raise AppError("Original recovery directory is used by a container",409)
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise AppError("Safe directory deletion unavailable",409)
+            if entry.get("original_identity")!=[original.stat().st_dev,original.stat().st_ino]:
+                raise AppError("Original recovery directory identity changed",409)
+            entry["delete_started"]=True
+            backup_save(job)
+            shutil.rmtree(original)
+            entry["deleted"]=True
+            backup_save(job)
+        except Exception as exc:
+            errors.append(entry["source"]+": "+str(exc))
+    return errors
+
+
 def restore_worker(job,payload):
     import fcntl
     lock=None
@@ -4588,6 +4630,8 @@ def restore_worker(job,payload):
                 sync_restore_volume(local.parent/entry["stage"]/local.name,local)
             else:
                 if local.exists():
+                    entry["original_identity"]=[local.stat().st_dev,local.stat().st_ino]
+                    backup_save(job)
                     local.rename(local.parent/entry["original"])
                 (local.parent/entry["stage"]/local.name).rename(local)
         if recreate:
@@ -4613,7 +4657,17 @@ def restore_worker(job,payload):
                 job["template_note"]="Existing Unraid template retained"
         job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"]]
         job.update(status="completed",phase="completed",runtime=[],detail="Restore finished",units_done=None,units_total=None)
+        if cross_server and payload.get("existing_storage_policy")=="delete":
+            job.update(status="running",phase="cleanup",detail="Restore committed; deleting approved original directories",restore_committed=True)
+            backup_save(job)
+            errors=purge_restore_originals(job,client)
+            job["preserved_paths"]=[destination_host_path(host_to_local(e["source"]).parent/e["original"]) for e in job["restore_entries"] if e["existed"] and not e.get("deleted")]
+            job["deleted_original_paths"]=[e["source"] for e in job["restore_entries"] if e.get("deleted")]
+            job.update(status="completed",phase="completed",detail="Restore finished; original data deletion completed" if not errors else "Restore finished; original data cleanup incomplete",cleanup_errors=errors)
     except Exception as exc:
+        if job.get("restore_committed"):
+            job.update(status="recovery_required",phase="cleanup_interrupted",error=str(exc))
+            return
         try:
             backup_progress(job,"recovering","Attempting restore rollback")
             rollback_restore_job(job)

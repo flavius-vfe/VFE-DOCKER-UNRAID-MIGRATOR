@@ -198,3 +198,14 @@ class BackupTests(unittest.TestCase):
         m.require_restore_storage_approval({"preserve_existing_paths":["/mnt/user/appdata/prunemate"]},info,items)
         with self.assertRaises(m.AppError):
             m.require_restore_storage_approval({"preserve_existing_paths":["/mnt/user/appdata/prunemate"]},info,[])
+
+    def test_delete_restore_requires_extra_confirmation(self):
+        info={"_restore_cross_server":True}
+        items=[{"source":"/mnt/user/appdata/demo","existed":True,"volume":None}]
+        payload={"existing_storage_policy":"delete","preserve_existing_paths":["/mnt/user/appdata/demo"]}
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,info,items)
+        payload["delete_confirmation"]="DELETE ORIGINAL DATA"
+        m.require_restore_storage_approval(payload,info,items)
+        with self.assertRaises(m.AppError):
+            m.require_restore_storage_approval(payload,{"_restore_cross_server":False},items)
