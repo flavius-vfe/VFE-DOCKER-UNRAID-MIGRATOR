@@ -6,8 +6,8 @@ Two independent stable product editions for Unraid. Choose the product that fits
 |---|---|---|
 | Product | VFE Docker Unraid Migrator | VFE Docker Backup & Migration Manager |
 | Edition channel | **Stable** | **Stable** |
-| Stable version | **0.0.2 — available** | **0.0.3 — publishing; check release status** |
-| Current installable version | `0.0.2` | `0.0.3-beta.1` (testing) |
+| Stable version | **0.0.2 — available** | **0.0.3 — available** |
+| Current installable version | `0.0.2` | `0.0.3` |
 | Docker migration and rollback | Yes | Yes |
 | Local/remote backups, schedules, retention | No | Yes |
 | Restore and disaster recovery | No | Yes |
@@ -31,9 +31,9 @@ The complete edition adds backup, recovery and migration capabilities. Its indep
 ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.3
 ```
 
-[Manager documentation](docs/manager-edition.md) · [Stable source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/release/backup-manager) · [Development source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/development/v0.0.3) · [Current testing XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/development/v0.0.3/templates/my-vfe-docker-unraid-migrator-v003-beta.xml)
+[Release v0.0.3](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases/tag/v0.0.3) · [Unraid XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.3/templates/my-vfe-docker-unraid-migrator-v003-beta.xml) · [Manager documentation](docs/manager-edition.md) · [Stable source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/release/backup-manager) · [Development source](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/tree/development/v0.0.3)
 
-Stable image publication is in progress. Check the [publishing workflow](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/actions/runs/46197727150) and [releases](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases) before installing. The existing `0.0.3-beta.1` development image remains available for testing. Existing 0.0.2 users do not need to change anything.
+Both stable images are published. Existing 0.0.2 users do not need to change anything. The development tag `0.0.3-beta.1` remains a separate testing channel, not the stable Manager installation. The Manager template retains its historical container name and appdata path for compatibility; the `-beta` suffix in those paths does not indicate the release channel.
 
 ## Installation separation
 
