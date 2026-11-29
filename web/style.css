@@ -265,22 +265,28 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 .backup-discovery-controls button{white-space:nowrap}
 .backup-discovery-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:12px 0 8px}
 .backup-discovery-toolbar button{padding:6px 10px;font-size:.8rem}
-.backup-catalog-compact{border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.backup-catalog-compact .backup-catalog-heading,.backup-catalog-compact .backup-group>summary{display:grid;grid-template-columns:minmax(0,2fr) minmax(75px,.7fr) minmax(60px,.45fr) minmax(120px,1fr);align-items:center;gap:10px;padding:9px 12px;font-size:.84rem}
-.backup-catalog-compact .backup-catalog-heading{color:var(--muted);background:rgba(255,255,255,.035);font-size:.76rem;font-weight:700}
-.backup-catalog-compact .backup-group{margin:0;border-top:1px solid var(--line)}
-.backup-catalog-compact .backup-group>summary{list-style:none;cursor:pointer;min-height:36px;box-sizing:border-box}
+
+.backup-catalog-compact{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:start}
+.backup-catalog-compact .backup-group{min-width:0;margin:0;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.015)}
+.backup-catalog-compact .backup-group>summary{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;padding:10px 12px;font-size:.84rem;list-style:none;cursor:pointer;box-sizing:border-box;min-height:76px}
 .backup-catalog-compact .backup-group>summary::-webkit-details-marker{display:none}
 .backup-catalog-compact .backup-group>summary strong{overflow-wrap:anywhere}
 .backup-catalog-compact .backup-group>summary strong::before{content:"▸";display:inline-block;width:16px;color:var(--muted)}
 .backup-catalog-compact .backup-group[open]>summary strong::before{content:"▾"}
 .backup-catalog-compact .backup-group>summary:hover{background:rgba(255,255,255,.045)}
 .backup-catalog-compact .backup-group>summary:focus-visible{outline:2px solid #ff902e;outline-offset:-2px}
-.backup-catalog-compact .backup-group-versions{padding:0 12px 4px 28px;background:rgba(0,0,0,.10)}
-.backup-catalog-compact .backup-version{padding:9px 0}
-.backup-catalog-compact .backup-version button{padding:7px 10px;font-size:.8rem}
+.backup-catalog-compact .backup-tile-meta,.backup-catalog-compact .backup-tile-date{display:block;padding-left:16px;color:var(--muted);font-size:.76rem;overflow-wrap:anywhere}
+.backup-catalog-compact .backup-group-versions{padding:0 10px 4px;background:rgba(0,0,0,.10)}
+.backup-catalog-compact .backup-version{display:flex;flex-direction:column;align-items:stretch;gap:7px;padding:9px 0;min-width:0}
+.backup-catalog-compact .backup-version .history-actions{justify-content:flex-start;gap:5px}
+.backup-catalog-compact .backup-version button{padding:6px 8px;font-size:.76rem}
 .backup-catalog-compact .backup-version small{font-size:.76rem}
-.backup-catalog-compact .failed-backup-catalog{margin:0;border:0;border-top:1px solid var(--line);border-radius:0;padding:10px 12px}
+.backup-catalog-compact .failed-backup-catalog{grid-column:1/-1;margin:0;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .backup-catalog-compact .failed-backup-catalog>summary{cursor:pointer;color:#ff737d}
-.backup-catalog-compact>p{padding:10px 12px}
-@media(max-width:800px){.backup-discovery-controls{grid-template-columns:1fr}.backup-catalog-compact .backup-catalog-heading,.backup-catalog-compact .backup-group>summary{grid-template-columns:minmax(0,2fr) minmax(60px,.8fr) 55px;gap:6px}.backup-catalog-compact .backup-catalog-heading>span:last-child,.backup-catalog-compact .backup-group>summary>span:last-child{display:none}.backup-catalog-compact .backup-group-versions{padding-left:12px}}
+.backup-catalog-compact .failed-backup-catalog .backup-version{flex-direction:row;align-items:center;flex-wrap:wrap}
+.backup-catalog-compact>p{grid-column:1/-1;padding:10px 12px}
+.backup-discovery{container-type:inline-size}
+@container (max-width:1150px){.backup-catalog-compact{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container (max-width:850px){.backup-catalog-compact{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:460px){.backup-catalog-compact{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:800px){.backup-discovery-controls{grid-template-columns:1fr}}
