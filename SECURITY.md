@@ -15,3 +15,7 @@
 - The application rejects symlinked host path components and nested mounts and isolates single-file rsync targets. These checks do not sandbox a hostile local administrator or a compromised paired agent; Docker socket access remains host-equivalent. Do not alter filesystem mounts or run other writers during migrations.
 - HTTPS is supported for peer URLs via an externally configured trusted TLS proxy. Default HTTP and rsync daemon data remain unencrypted; a trusted isolated LAN or encrypted tunnel is still required.
 - The CI workflow scans the built image for high/critical vulnerabilities and scans the source tree for secrets. Review findings and update base images and packages before release.
+
+## Manager Edition
+
+Current stable Manager: 0.0.5, ports 8230/8231. See [Manager security documentation](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/blob/v0.0.5/SECURITY.md). Migration Edition 0.0.2 remains independent. Manager purge permanently deletes protected local archives; keep independent backups.
