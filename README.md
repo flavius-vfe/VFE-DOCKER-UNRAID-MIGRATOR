@@ -20,3 +20,5 @@ Initial development baseline: no new migration/backup/restore functionality yet.
 ### Backup failure isolation and history logs
 
 Verified archives are published independently of original runtime recovery. Individual archive failures are recorded and the remaining safely stopped members continue. A failed stop skips related shared-storage/VPN components; preflight remains strict. Partial groups cannot be group-restored; incomplete VPN groups are not replicated remotely. Retention is skipped on partial/recovery failures. Recovery-required still blocks new operations. Failed partial files remain hidden for diagnosis. Log refresh preserves scroll position and expanded state, with optional follow and copy (manual selection on HTTP). Up to 5,000 recent events are retained.
+
+Backup operation results appear beneath each operation log: successful verified/published containers and failed or unpublished containers with reasons. Runtime recovery warnings and remote-copy failures are separate from local archive results. Older records without explicit per-container results show only confirmed publications and identify missing publications without guessing their cause.
