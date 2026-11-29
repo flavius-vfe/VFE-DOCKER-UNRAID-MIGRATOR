@@ -290,3 +290,12 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 @container (max-width:850px){.backup-catalog-compact{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:460px){.backup-catalog-compact{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:800px){.backup-discovery-controls{grid-template-columns:1fr}}
+
+/* Readability adjustment scoped to Discover Backups. */
+.backup-catalog-compact .backup-group>summary{font-size:.96rem;line-height:1.35}
+.backup-catalog-compact .backup-tile-meta,.backup-catalog-compact .backup-tile-date{font-size:.87rem;line-height:1.4}
+.backup-catalog-compact .backup-version{font-size:.96rem;line-height:1.4}
+.backup-catalog-compact .backup-version small{font-size:.87rem;line-height:1.4}
+.backup-catalog-compact .backup-version button{font-size:.87rem}
+.backup-discovery-toolbar small,.backup-discovery-toolbar button{font-size:.9rem}
+.backup-catalog-compact .failed-backup-catalog>summary{font-size:1rem}
