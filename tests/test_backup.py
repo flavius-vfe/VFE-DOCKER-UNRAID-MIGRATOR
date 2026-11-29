@@ -678,3 +678,43 @@ class FailedBackupStorageTests(unittest.TestCase):
                 m.delete_failed_backup({"root":"/mnt/user/backups","id":failed[0]["id"],"path":failed[0]["path"],"confirmed":True})
             self.assertEqual((good/"keep").read_bytes(),b"correct")
             self.assertEqual(m.failed_backup_catalog("/mnt/user/backups"),[])
+
+
+class BackupServerNamingTests(unittest.TestCase):
+    def test_exact_server_name_reused_without_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            server={"server_name":"Tower3","server_id":"identity-a"}
+            folder=m.backup_server_dir(root,server)
+            self.assertEqual(folder,root/"Tower3")
+            self.assertEqual(m.backup_server_dir(root,server),folder)
+            self.assertEqual([p.name for p in root.iterdir()],["Tower3"])
+
+    def test_conflicting_identity_never_creates_suffix_or_changes_existing_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            folder=m.backup_server_dir(root,{"server_name":"Tower3","server_id":"identity-a"})
+            (folder/"keep").write_text("original")
+            with self.assertRaises(m.AppError):
+                m.backup_server_dir(root,{"server_name":"Tower3","server_id":"identity-b"})
+            self.assertEqual([p.name for p in root.iterdir()],["Tower3"])
+            self.assertEqual((folder/"keep").read_text(),"original")
+
+    def test_legacy_suffix_preserved_and_unowned_folder_not_claimed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            legacy=root/"Tower3-bfa8923b66";legacy.mkdir()
+            (legacy/"keep").write_text("historical")
+            canonical=root/"Tower3";canonical.mkdir()
+            (canonical/"existing").write_text("unknown owner")
+            with self.assertRaises(m.AppError):
+                m.backup_server_dir(root,{"server_name":"Tower3","server_id":"identity-a"})
+            self.assertEqual((legacy/"keep").read_text(),"historical")
+            self.assertFalse((canonical/".vfe-server.json").exists())
+
+    def test_unsafe_server_name_rejected_without_creating_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with self.assertRaises(m.AppError):
+                m.backup_server_dir(root,{"server_name":"../Tower3","server_id":"identity-a"})
+            self.assertEqual(list(root.iterdir()),[])

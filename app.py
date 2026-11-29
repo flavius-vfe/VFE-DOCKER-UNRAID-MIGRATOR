@@ -3687,21 +3687,37 @@ def safe_backup_child(parent, name):
 
 
 def backup_server_dir(root, server):
-    # Keep the visible server name, but distinguish renamed or duplicate servers by identity.
-    name = backup_component(server["server_name"])
-    for candidate in (name, name+"-"+hashlib.sha256(server["server_id"].encode()).hexdigest()[:10]):
-        path = safe_backup_child(root,candidate)
-        path.mkdir(mode=0o700,exist_ok=True)
-        marker = safe_backup_child(path,".vfe-server.json")
-        if marker.exists():
-            if json.loads(marker.read_text()).get("server_id") == server["server_id"]:
-                return path
-            continue
-        if any(path.iterdir()):
-            continue
-        atomic_write_json(marker,{"server_id":server["server_id"],"server_name":server["server_name"]})
-        return path
-    raise AppError("Backup server folder identity conflict",409)
+    # A server's visible folder must be its name, never an ID-suffixed alias.
+    # Keep the ownership marker: same-name servers must not mix archives.
+    name=server.get("server_name")
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}",name) or name in {".",".."}:
+        raise AppError("Choose a filesystem-safe server name in Settings before backing up",409)
+    path=safe_backup_child(root,name)
+    path.mkdir(mode=0o700,exist_ok=True)
+    if not path.is_dir():
+        raise AppError("Backup server path is not a directory: "+name,409)
+    marker=safe_backup_child(path,".vfe-server.json")
+    identity={"server_id":server["server_id"],"server_name":name}
+    if marker.exists():
+        try:
+            existing=json.loads(marker.read_text())
+        except (OSError,ValueError) as exc:
+            raise AppError("Unreadable backup server identity: "+name,409) from exc
+        if isinstance(existing,dict) and existing.get("server_id")==identity["server_id"]:
+            return path
+        raise AppError("Backup folder "+name+" belongs to a different server identity. Preserve existing archives and resolve the identity conflict before retrying; no suffix will be created.",409)
+    if any(path.iterdir()):
+        raise AppError("Backup folder "+name+" already contains data without a verified server identity. Review it before retrying; no suffix will be created.",409)
+    # Exclusive creation prevents concurrent agents claiming the same empty folder.
+    try:
+        fd=os.open(marker,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"w",encoding="utf-8") as stream:
+            json.dump(identity,stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError as exc:
+        raise AppError("Backup folder identity changed concurrently; retry after review",409) from exc
+    return path
 
 
 def verify_backup_folder(folder):
