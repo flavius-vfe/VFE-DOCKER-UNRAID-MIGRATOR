@@ -1118,6 +1118,21 @@ $("clearBackupOperations").onclick=async()=>{
     await pollBackupOperations();
   }catch(e){flash(e.message,"bad");}
 };
+$("purgeLocalBackups").onclick=async()=>{
+  const phrase="PURGE /mnt/user/backups/docker";
+  if(!confirm("PERMANENT DELETION on the current server only.\n\nAll contents of /mnt/user/backups/docker will be deleted, including verified, pinned, protected, incomplete backups and pending remote copies stored locally. Backup/restore operation logs will be cleared. Remote servers, schedules and container appdata are not deleted. Internal runtime recovery journals are preserved.\n\nThis cannot be undone. Continue?"))return;
+  const confirmation=prompt("Type exactly: "+phrase);
+  if(confirmation!==phrase)return;
+  const button=$("purgeLocalBackups");
+  button.disabled=true;
+  try{
+    const result=await api("/api/backups/purge",{method:"POST",body:JSON.stringify({confirmation})});
+    trackedBackupId=null;
+    flash("Purge complete: "+result.removed_entries+" storage entries removed; "+result.cleared_logs+" operation logs cleared.");
+    await loadBackupHistory();
+  }catch(e){flash("Purge did not complete; check storage and retry: "+e.message,"bad");}
+  finally{button.disabled=false;}
+};
 $("backupRefresh").onclick=loadBackupHistory;
 $("backupStart").onclick=async()=>{
   const ids=qsa(".backup-select:checked").map(x=>x.value);

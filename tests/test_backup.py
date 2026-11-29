@@ -815,3 +815,45 @@ class RecoveryProgressTests(unittest.TestCase):
         self.assertEqual(client.set_restart_policy.call_count,2)
         self.assertEqual(progress.call_args.args[-2:],(2,2))
         self.assertNotIn("recovery_pending",job)
+
+
+class LocalPurgeTests(unittest.TestCase):
+    def test_requires_exact_confirmation(self):
+        with self.assertRaises(m.AppError):
+            m.purge_local_backups({"confirmation":"PURGE"})
+
+    def test_active_operation_blocks_purge(self):
+        with patch.object(m,"active_source_job",return_value=True):
+            with self.assertRaises(m.AppError):
+                m.purge_local_backups({"confirmation":m.PURGE_CONFIRMATION})
+
+    def test_purge_removes_protected_data_and_keeps_outside_files(self):
+        from contextlib import ExitStack
+        import builtins
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base=Path(tmp)
+            root=base/"backups"
+            root.mkdir()
+            (root/"Tower3").mkdir()
+            (root/"Tower3"/"protected").write_text("archive")
+            outside=base/"outside"
+            outside.write_text("keep")
+            (root/"link").symlink_to(outside)
+            state=base/"state"
+            state.mkdir()
+            stack.enter_context(patch.object(m,"DATA_DIR",state))
+            stack.enter_context(patch.object(m,"active_source_job",return_value=False))
+            stack.enter_context(patch.object(m,"active_destination_transaction",return_value=False))
+            stack.enter_context(patch.object(m,"host_to_local",return_value=root))
+            stack.enter_context(patch.object(m,"backup_catalog",return_value=[]))
+            stack.enter_context(patch.object(m,"open",create=True,side_effect=lambda *a,**k:builtins.open(base/"lock","a")))
+            job={"id":"purge-test","created_at":"now","status":"completed","backup_root":m.PURGE_BACKUP_ROOT,"remote_retry":True,"remote_status":"failed","versions":[]}
+            m.backup_save(job)
+            result=m.purge_local_backups({"confirmation":m.PURGE_CONFIRMATION})
+            self.assertEqual(result["removed_entries"],2)
+            self.assertEqual(list(root.iterdir()),[])
+            self.assertEqual(outside.read_text(),"keep")
+            saved=m.backup_records()[0]
+            self.assertFalse(saved["remote_retry"])
+            self.assertTrue(saved["history_hidden"])
+            self.assertNotIn("events",saved)

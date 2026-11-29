@@ -3946,6 +3946,70 @@ def retain_failed_backup_members(job,server,server_dir,stage):
             backup_save(job)
 
 
+PURGE_BACKUP_ROOT = "/mnt/user/backups/docker"
+PURGE_CONFIRMATION = "PURGE /mnt/user/backups/docker"
+
+
+def purge_local_backups(payload):
+    """Explicit destructive reset of the default local backup store only."""
+    import fcntl
+    if payload.get("confirmation") != PURGE_CONFIRMATION:
+        raise AppError("Type the exact purge confirmation phrase",400)
+    with MIGRATION_START_LOCK:
+        if active_source_job(include_backup_recovery=False) or active_destination_transaction():
+            raise AppError("Stop active operations and resolve restore/migration recovery before purging",409)
+        with open("/host/var/lock/backup-unraid.lock","a") as lock:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise AppError("Another host backup operation is active",409) from exc
+            root=host_to_local(PURGE_BACKUP_ROOT)
+            if root.exists() and not root.is_dir():
+                raise AppError("Backup root is not a directory",409)
+            if paths_overlap(root.resolve(),DATA_DIR.resolve()):
+                raise AppError("Backup root overlaps agent data",409)
+            assert_no_nested_mounts(root)
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise AppError("Safe recursive deletion is unavailable",409)
+            jobs=backup_records()
+            # Cancel local pending retries BEFORE removing their source archives.
+            # Preserve internal runtime journals and records for other storage roots.
+            cleared=0
+            removed_ids=set()
+            for job in jobs:
+                versions=job.get("versions",[])
+                def in_scope(path):
+                    return isinstance(path,str) and Path(path).is_relative_to(Path(PURGE_BACKUP_ROOT))
+                affected=(job.get("backup_root")==PURGE_BACKUP_ROOT or in_scope(job.get("archive_path")) or any(in_scope(v.get("path")) for v in versions))
+                if affected and job.get("type")!="restore":
+                    removed_ids.update(v["id"] for v in versions if in_scope(v.get("path")) and v.get("id"))
+                    job.update(remote_retry=False,remote_next_attempt=None)
+                    if job.get("remote_status") in {"failed","unconfirmed","transferring"}:
+                        job.update(remote_status="cancelled",remote_error="Local backup purge requested")
+                    job["purge_requested"]=True
+                job["history_hidden"]=True
+                job.pop("events",None)
+                backup_save(job)
+                cleared+=1
+            # Remove pins only for archives in this root; preserve pins elsewhere.
+            if root.is_dir():
+                for v in backup_catalog(PURGE_BACKUP_ROOT):
+                    if v.get("id"):
+                        removed_ids.add(v["id"])
+            if removed_ids:
+                atomic_write_json(pin_file(),sorted(backup_pins()-removed_ids))
+            removed=0
+            if root.is_dir():
+                for child in root.iterdir():
+                    # Unlink links themselves, never follow their targets.
+                    if child.is_symlink() or not child.is_dir():
+                        child.unlink()
+                    else:
+                        shutil.rmtree(child)
+                    removed+=1
+            return {"ok":True,"root":PURGE_BACKUP_ROOT,"removed_entries":removed,"cleared_logs":cleared}
+
+
 def delete_failed_backup(payload):
     # Separate namespace, separate endpoint, no successful backup IDs accepted.
     with MIGRATION_START_LOCK:
@@ -6932,6 +6996,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/backups/plan":
                 root,plans=backup_plan(payload)
                 self._json(200,{"start_order":[p["name"] for p in plans],"stop_order":[p["name"] for p in reversed(plans)],"dependencies":[{"container":p["name"],"provider":next(q["name"] for q in plans if q["id"]==p["network_provider"])} for p in plans if p["network_provider"]]})
+            elif path == "/api/backups/purge":
+                self._json(200,purge_local_backups(payload))
             elif path == "/api/backups/clear-operations":
                 self._json(200,clear_backup_operation_logs())
             elif path == "/api/backups/start":
