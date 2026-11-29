@@ -313,3 +313,23 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 @container (max-width:1150px){#backupContainers.mapping-list{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container (max-width:850px){#backupContainers.mapping-list{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container (max-width:460px){#backupContainers.mapping-list{grid-template-columns:minmax(0,1fr)}}
+
+/* Schedules: compact form and matching responsive container tiles. */
+#view-schedules > .panel{container-type:inline-size;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;align-items:start}
+#view-schedules > .panel > h3,#view-schedules > .panel > p,#scheduleRemoteRow,#scheduleContainers,#view-schedules > .panel > label:has(#scheduleImages){grid-column:1/-1;margin:0}
+#view-schedules > .panel > label{min-width:0;margin:0;font-size:.96rem}
+#view-schedules > .panel > label:has(#schedulePath){grid-column:span 2}
+#view-schedules > .panel > label > input:not([type=checkbox]),#view-schedules > .panel > label > select{width:100%;min-width:0;box-sizing:border-box}
+#scheduleContainers.mapping-list{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:stretch}
+#scheduleContainers .check-row{min-width:0;margin:0;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,.015);font-size:.96rem;line-height:1.35;cursor:pointer;box-sizing:border-box}
+#scheduleContainers .check-row span{min-width:0;flex:1;overflow-wrap:anywhere;font-weight:650}
+#scheduleContainers .check-row input{accent-color:#ff902e}
+#scheduleContainers .check-row:hover{background:rgba(255,255,255,.045)}
+#scheduleContainers .check-row:has(input:checked){border-color:#ff902e;background:rgba(255,144,46,.07)}
+#scheduleContainers .check-row:focus-within{outline:2px solid #ff902e;outline-offset:1px}
+#scheduleCreate{grid-column:1/-1;justify-self:start}
+@container (max-width:1150px){#scheduleContainers.mapping-list{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container (max-width:850px){#scheduleContainers.mapping-list{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:460px){#scheduleContainers.mapping-list{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1100px){#view-schedules > .panel{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){#view-schedules > .panel{grid-template-columns:minmax(0,1fr)}#view-schedules > .panel > label:has(#schedulePath){grid-column:1/-1}}
