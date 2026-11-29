@@ -4475,7 +4475,7 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         folder.rename(final)
         tx["versions"].append({"id":m["backup_id"],"container_name":m["container_name"],"server_name":m["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in m["files"])})
         atomic_write_json(journal,tx)
-    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":spec["group_id"] if spec else job_id,"created_at":utc_now(),"versions":tx["versions"],"network_dependencies":[{"container_id":m["container_id"],"provider_id":m["network_provider"]} for _,_,m in prepared if m.get("network_provider")]})
+    atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":spec["group_id"] if spec else job_id,"created_at":utc_now(),"versions":tx["versions"],"partial":payload.get("partial") is True,"network_dependencies":[{"container_id":m["container_id"],"provider_id":m["network_provider"]} for _,_,m in prepared if m.get("network_provider")]})
     stage.rmdir()
     tx["status"]="completed"
     atomic_write_json(journal,tx)
@@ -4507,7 +4507,7 @@ def replicate_backup(job,payload,server_dir,stamp):
         backup_progress(job,"remote_transfer","Sending verified archives to paired server")
         run_rsync_local_path(stage,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False,progress_callback=transfer_progress)
         backup_progress(job,"remote_verify","Waiting for destination checksum verification")
-        result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":stamp,"versions":expected},timeout=TRANSFER_TIMEOUT)
+        result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":stamp,"versions":expected,"partial":bool(job.get("member_failures"))},timeout=TRANSFER_TIMEOUT)
         if result.get("status")!="completed":
             raise AppError("Remote backup publication not confirmed",409)
         job["remote_versions"]=result["versions"]
@@ -4603,6 +4603,8 @@ def backup_worker(job, payload):
     import fcntl
     lock = None
     stage = None
+    recovery_attempted = False
+    errors = []
     try:
         lock = open("/host/var/lock/backup-unraid.lock", "a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4647,11 +4649,15 @@ def backup_worker(job, payload):
                     backup_member_failure(job,p,"skipped","Related container could not be stopped safely")
                 continue
             try:
+                if any((client.inspect_container(cid).get("State") or {}).get("Running") for cid in components[p["id"]]):
+                    blocked.update(components[p["id"]])
+                    raise AppError("Related container became active before archive capture",409)
                 versions.append(backup_capture_member(job,payload,client,server,server_dir,stage,stamp,index,plans,p))
             except Exception as exc:
                 backup_member_failure(job,p,"archive",exc)
         backup_progress(job,"restarting","Recovering original container runtime")
         errors = backup_recover_runtime(job)
+        recovery_attempted = True
         job["recovery_errors"] = errors
         if not errors:
             job["runtime"] = []
@@ -4700,11 +4706,14 @@ def backup_worker(job, payload):
         if errors:
             job["error"]="Source runtime recovery failed: "+"; ".join(errors)
     except Exception as exc:
-        backup_progress(job,"recovering","Recovering original runtime after backup failure")
-        errors = backup_recover_runtime(job)
-        job.update(status="recovery_required" if errors else "failed",phase="failed",error=str(exc),recovery_errors=errors)
+        if not recovery_attempted:
+            backup_progress(job,"recovering","Recovering original runtime after backup failure")
+            errors = backup_recover_runtime(job)
+        job.update(status="recovery_required" if errors else "completed_with_errors" if job.get("versions") else "failed",phase="failed",error=str(exc),recovery_errors=errors)
         if not errors:
             job["runtime"] = []
+        if stage is not None and stage.is_dir() and not stage.is_symlink():
+            job["partial_path"] = destination_host_path(stage)
     finally:
         backup_save(job)
         if lock:

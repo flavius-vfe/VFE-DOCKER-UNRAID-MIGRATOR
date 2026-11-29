@@ -624,3 +624,33 @@ class PartialBackupTests(unittest.TestCase):
             self.assertTrue(job["runtime"])
             self.assertTrue(m.backup_active())
             self.assertTrue((Path(tmp)/job["versions"][0]["path"].lstrip("/")).is_dir())
+
+
+    def test_stop_failure_skips_related_provider_but_keeps_independent_member(self):
+        from unittest.mock import MagicMock, patch
+        from contextlib import ExitStack
+        import uuid
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root=Path(tmp)/"mnt/user/backups"
+            plans=[{"id":x,"name":x,"mounts":[],"network_provider":"provider" if x=="consumer" else None,"running":True,"restart":{"Name":"always"}} for x in ("provider","consumer","independent")]
+            client=MagicMock()
+            client.inspect_container.side_effect=lambda cid:{"State":{"Running":cid=="consumer"}}
+            client.stop_container.side_effect=lambda cid: (_ for _ in ()).throw(OSError("cannot stop")) if cid=="consumer" else None
+            job={"id":str(uuid.uuid4()),"created_at":"now"}
+            def capture(job,payload,client,server,server_dir,stage,stamp,index,plans,p):
+                folder=stage/p["name"];folder.mkdir()
+                parent=server_dir/p["name"];parent.mkdir()
+                return folder,parent/stamp,{"backup_id":p["id"],"container_id":p["id"],"container_name":p["name"],"files":[]}
+            for name,value in {"HOST_PREFIX":Path(tmp),"DATA_DIR":Path(tmp)/"data"}.items():stack.enter_context(patch.object(m,name,value))
+            stack.enter_context(patch.object(m,"backup_plan",return_value=(root,plans)))
+            stack.enter_context(patch.object(m,"load_state",return_value={"server_id":"local","server_name":"Tower"}))
+            stack.enter_context(patch.object(m,"DockerClient",return_value=client))
+            stack.enter_context(patch.object(m,"backup_capture_member",side_effect=capture))
+            stack.enter_context(patch.object(m,"backup_recover_runtime",return_value=[]))
+            stack.enter_context(patch.object(m,"open",create=True,side_effect=lambda *args,**kw:__import__("builtins").open(Path(tmp)/"lock","a")))
+            m.backup_worker(job,{"destination_server_id":"local"})
+            self.assertEqual(job["status"],"completed_with_errors")
+            self.assertEqual([x["container_name"] for x in job["versions"]],["independent"])
+            self.assertEqual({f["container_name"] for f in job["member_failures"]},{"consumer","provider"})
+            self.assertFalse(m.backup_active())
+            self.assertNotIn("provider",[call.args[0] for call in client.stop_container.call_args_list])
