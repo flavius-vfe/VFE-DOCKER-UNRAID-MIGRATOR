@@ -783,3 +783,35 @@ class RemoteRetryLimitTests(unittest.TestCase):
         with patch.object(m,"backup_records",return_value=[job]):
             with self.assertRaises(m.AppError):
                 m.delete_backup_version({"id":"good","path":"/mnt/user/backups/good"})
+
+
+class RecoveryProgressTests(unittest.TestCase):
+    def entry(self,cid,provider=None,group=None):
+        return {"id":cid,"name":cid,"running":True,"restart":{"Name":"unless-stopped"},"network_provider":provider,"recovery_group":group}
+
+    def test_recovery_groups_keep_dependencies_and_storage_together(self):
+        entries=[self.entry("vpn"),self.entry("dependent","vpn","storage"),self.entry("shared",group="storage"),self.entry("other")]
+        self.assertEqual([[e["id"] for e in group] for group in m.backup_recovery_groups(entries)],[["vpn","dependent","shared"],["other"]])
+
+    def test_running_unhealthy_is_warning_but_stopped_dependent_stays_fenced(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_container.side_effect=lambda cid: {"State":{"Running":cid=="vpn","Health":{"Status":"unhealthy"}}}
+        with patch.object(m,"DockerClient",return_value=client),patch.object(m,"HEALTH_TIMEOUT",0):
+            errors,warnings=m.backup_recover_group([self.entry("vpn"),self.entry("dependent","vpn")],lambda *args:None)
+        self.assertEqual(len(warnings),1)
+        self.assertEqual(len(errors),1)
+        client.start_container.assert_not_called()
+        client.set_restart_policy.assert_called_once_with("vpn",{"Name":"unless-stopped"})
+
+    def test_parallel_groups_report_progress_and_preserve_warning(self):
+        from unittest.mock import MagicMock
+        client=MagicMock()
+        client.inspect_container.side_effect=lambda cid: {"State":{"Running":True,"Health":{"Status":"unhealthy" if cid=="vpn" else "healthy"}}}
+        job={"runtime":[self.entry("vpn"),self.entry("other")],"phase":"restarting"}
+        with patch.object(m,"DockerClient",return_value=client),patch.object(m,"HEALTH_TIMEOUT",0),patch.object(m,"backup_progress") as progress:
+            self.assertEqual(m.backup_recover_runtime(job),[])
+        self.assertEqual(len(job["recovery_warnings"]),1)
+        self.assertEqual(client.set_restart_policy.call_count,2)
+        self.assertEqual(progress.call_args.args[-2:],(2,2))
+        self.assertNotIn("recovery_pending",job)
