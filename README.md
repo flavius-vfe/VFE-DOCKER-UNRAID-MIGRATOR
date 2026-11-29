@@ -1,11 +1,18 @@
-# VFE Docker Backup & Migration Manager — 0.0.4
+# VFE Docker Backup & Migration Manager — development 0.0.5-beta.1
 
-Independent stable Manager Edition; not a replacement for Migration Edition 0.0.2.
+Development and debugging branch based on the released Manager v0.0.4. Not a stable release. Public stable editions remain Migration 0.0.2 and Manager 0.0.4: [official homepage](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR).
 
-[Public edition comparison](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR) · [Installation and safe naming transition](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md)
+Development image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1` (available after successful CI publication). [Unraid development XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.5/templates/my-vfe-docker-unraid-manager-dev.xml) · [Install and testing guide](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md).
 
-Image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.4` (use after successful publication). Clean template: [templates/my-vfe-docker-unraid-manager.xml](templates/my-vfe-docker-unraid-manager.xml).
+| Setting | Development |
+|---|---|
+| Container | vfe-docker-unraid-manager-dev |
+| Appdata | /mnt/user/appdata/vfe-docker-unraid-manager-dev |
+| HTTP WebUI | 8240 |
+| rsync | 8241 |
 
-Migration, local/remote backups, scheduling, retention, verified archives and standalone remote restore. Matching nested migration bind paths are supported. Nested backup restore, remote migration log deletion and legacy archive import remain unavailable. Compose support is limited to stopped single-service data recovery. See [0.0.3 stable notes](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/releases/tag/v0.0.3) and [development history](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/blob/development/v0.0.3/README.md).
+The development tag is intentionally movable during testing. Every push runs regression and local rsync tests plus vulnerability and secret scans before publishing only the development tag. Stable releases and stable tags are never published from this branch. Promotion requires explicit approval and a separately prepared release branch/version.
 
-Use trusted LAN HTTP/rsync, matching versions, and independent backups. Never run overlapping operations with the other edition.
+Use disposable workloads, fresh agent identity and separate test backup roots. Never mount production agent appdata into the development instance. Stop other editions on participating hosts before operations; separate ports and appdata do not isolate Docker or host storage. Keep HTTP/rsync on trusted LAN only. Install matching development builds on peers. Existing recovery limitations remain unchanged.
+
+Initial development baseline: no new migration/backup/restore functionality yet.

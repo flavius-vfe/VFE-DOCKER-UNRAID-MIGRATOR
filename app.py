@@ -41,15 +41,15 @@ from typing import Any
 from xml.dom import minidom
 
 APP_NAME = "VFE Docker Backup & Migration Manager"
-APP_VERSION = "0.0.4"
+APP_VERSION = "0.0.5-beta.1"
 # The CI-built beta image sets this environment variable; stable defaults are unchanged.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 8
 HEALTH_TIMEOUT = max(10, int(os.getenv("HEALTH_TIMEOUT", "120")))
 HEALTH_STABLE_SECONDS = max(3, int(os.getenv("HEALTH_STABLE_SECONDS", "15")))
 BIND_ADDRESS = os.getenv("BIND_ADDRESS", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", os.getenv("PORT", "8210")))
-RSYNC_PORT = int(os.getenv("RSYNC_PORT", "8211"))
+WEB_PORT = int(os.getenv("WEB_PORT", os.getenv("PORT", "8240")))
+RSYNC_PORT = int(os.getenv("RSYNC_PORT", "8241"))
 DOCKER_HOST = os.getenv("DOCKER_HOST", "unix:///var/run/docker.sock")
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -705,7 +705,7 @@ def normalize_peer_url(value: str) -> str:
         value = "http://" + value
     parsed = urllib.parse.urlparse(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise PeerError("Enter a valid peer URL, for example http://192.168.0.102:8210")
+        raise PeerError("Enter a valid peer URL, for example http://192.168.0.102:8240")
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
 
 
@@ -897,7 +897,7 @@ def host_to_local(path: str) -> Path:
     parts = Path(normalized).parts
     if len(parts) <= 3 and len(parts) > 1 and parts[1] == "mnt":
         raise AppError("Refusing to migrate a whole Unraid disk or storage root", 409)
-    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta", "vfe-docker-unraid-migrator-v003-beta", "vfe-docker-unraid-manager"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
+    if any(part in {"vfe-docker-unraid-migrator", "vfe-docker-unraid-migrator-beta", "vfe-docker-unraid-migrator-v003-beta", "vfe-docker-unraid-manager", "vfe-docker-unraid-manager-dev"} for part in parts) or any(part.startswith(".vfe-migration-") for part in parts):
         raise AppError("Refusing to migrate protected agent data", 409)
     if len(parts) == 4 and parts[1] == "mnt" and parts[-1] == "appdata":
         raise AppError("Refusing to migrate the entire appdata share", 409)

@@ -42,6 +42,8 @@ class SafetyTests(unittest.TestCase):
         for path in ["/mnt/user", "/mnt/disk1", "/mnt/user/appdata",
                      "/mnt/cache/appdata/vfe-docker-unraid-migrator/jobs",
                      "/mnt/user/appdata/vfe-docker-unraid-manager/jobs",
+                     "/mnt/user/appdata/vfe-docker-unraid-manager-dev/jobs",
+                     "/mnt/cache/appdata/vfe-docker-unraid-manager-dev/jobs",
                      "/mnt/user/appdata/vfe-docker-unraid-migrator-v003-beta/jobs"]:
             with self.subTest(path=path), self.assertRaises(m.AppError):
                 m.host_to_local(path)

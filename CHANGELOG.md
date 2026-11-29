@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.5-beta.1 — development baseline
+
+Based on stable 0.0.4. Separate development identity, ports, template, appdata protection and CI-only beta publication. No new functional changes yet.
+
 ## 0.0.4 — Manager naming maintenance
 
 Clean stable container/template/appdata naming; old and new paths protected; updated WebUI branding, documentation and release checks. Existing 0.0.2 and 0.0.3 images remain immutable. No automatic state relocation.
