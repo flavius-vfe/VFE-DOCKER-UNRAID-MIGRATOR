@@ -718,3 +718,31 @@ class BackupServerNamingTests(unittest.TestCase):
             with self.assertRaises(m.AppError):
                 m.backup_server_dir(root,{"server_name":"../Tower3","server_id":"identity-a"})
             self.assertEqual(list(root.iterdir()),[])
+
+
+class ScheduledRemoteBackupTests(unittest.TestCase):
+    def test_remote_schedule_configuration_does_not_contact_remote(self):
+        with patch.object(m,"load_state",return_value={"server_id":"local"}),patch.object(m,"get_peer",return_value={}),patch.object(m,"signed_peer_json") as call:
+            plan={}
+            m.configure_schedule_destination(plan,{"destination_server_id":"remote","remote_path":"/mnt/user/backups/docker","remote_confirmed":True})
+            self.assertEqual(plan["destination_server_id"],"remote")
+            self.assertTrue(plan["remote_confirmed"])
+            call.assert_not_called()
+
+    def test_remote_schedule_requires_confirmation(self):
+        with patch.object(m,"load_state",return_value={"server_id":"local"}),patch.object(m,"get_peer",return_value={}):
+            with self.assertRaises(m.AppError):
+                m.configure_schedule_destination({},{"destination_server_id":"remote","remote_path":"/mnt/user/backups/docker"})
+
+    def test_remote_offline_preserves_local_versions(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m,"get_peer",side_effect=m.AppError("offline",409)),patch.object(m,"DATA_DIR",Path(tmp)):
+            job={"id":"test","created_at":"now","status":"running","versions":[{"id":"good"}],"remote_retry":True}
+            m.replicate_backup(job,{"destination_server_id":"remote","remote_path":"/mnt/user/backups"},Path(tmp),"stamp")
+            self.assertEqual(job["remote_status"],"failed")
+            self.assertEqual(job["versions"],[{"id":"good"}])
+            self.assertGreater(job["remote_next_attempt"],0)
+
+    def test_pending_remote_copy_protects_local_archive(self):
+        with patch.object(m,"backup_records",return_value=[{"remote_retry":True,"remote_status":"failed","versions":[{"id":"good"}]}]):
+            with self.assertRaises(m.AppError):
+                m.delete_backup_version({"id":"good","path":"/mnt/user/backups/good"})

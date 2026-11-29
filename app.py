@@ -4114,6 +4114,8 @@ def group_after_backup_deletion(data,manifest):
 
 
 def delete_backup_version(version):
+    if any(job.get("remote_retry") and job.get("remote_status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
+        raise AppError("Local backup is protected while scheduled remote copy is pending",409)
     if version["id"] in backup_pins():
         raise AppError("Protected backup version; unpin it first",409)
     folder=host_to_local(version["path"])
@@ -4191,6 +4193,23 @@ def schedule_due(profile, now):
     return profile.get("last_slot") != now.strftime("%Y-%m-%dT%H:%MZ")
 
 
+def configure_schedule_destination(plan,payload):
+    local=load_state()["server_id"]
+    destination=payload.get("destination_server_id") or local
+    if not isinstance(destination,str):
+        raise AppError("Invalid backup destination",400)
+    plan["destination_server_id"]=destination
+    if destination==local:
+        return
+    get_peer(destination)
+    path=payload.get("remote_path")
+    if not isinstance(path,str) or not path.startswith("/mnt/") or len(Path(path).parts)<4 or ".." in Path(path).parts or any(ord(c)<32 for c in path):
+        raise AppError("Select a dedicated remote backup storage folder",400)
+    if payload.get("remote_confirmed") is not True:
+        raise AppError("Confirm trusted LAN remote backup",400)
+    plan.update(remote_path=path,remote_confirmed=True)
+
+
 def schedule_action(payload):
     with SCHEDULE_LOCK:
         profiles = load_schedules()
@@ -4219,6 +4238,7 @@ def schedule_action(payload):
             if not 0<=weekday<=6 or not 1<=monthday<=28 or not 1<=keep<=365:
                 raise AppError("Invalid retention or schedule day",400)
             plan={"container_ids":payload.get("container_ids"),"path":str(payload.get("path") or ""),"exact_images":payload.get("exact_images") is True,"destination_server_id":load_state()["server_id"]}
+            configure_schedule_destination(plan,payload)
             _, containers=backup_plan(plan)
             if len(profiles)>=100:
                 raise AppError("Schedule limit reached",409)
@@ -4257,6 +4277,7 @@ def schedule_loop():
     while True:
         try:
             schedule_tick(datetime.now(timezone.utc))
+            retry_scheduled_remote_backups()
         except Exception:
             LOG.exception("Backup scheduler failed")
         time.sleep(15)
@@ -4487,8 +4508,11 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
     if tx and tx["peer_id"]!=peer_id:
         raise AppError("Remote backup belongs to another peer",403)
     if path=="/peer/backup/reserve":
-        if tx:
+        retry=payload.get("retry") is True and "existing_copy" not in payload
+        if tx and not (retry and tx["status"]=="aborted" and not tx.get("existing_copy") and not tx.get("versions")):
             raise AppError("Remote backup ID already reserved",409)
+        if tx and tx.get("root") and tx["root"]!=payload.get("root"):
+            raise AppError("Retry destination root differs from original",409)
         if active_source_job() or active_destination_transaction():
             raise AppError("Destination is busy or requires recovery",409)
         root=remote_backup_root(payload.get("root"),create=True)
@@ -4496,7 +4520,7 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
         if spec and any(v["id"]==spec["id"] and v["server_id"]==spec["origin_id"] for v in backup_catalog(payload["root"])):
             raise AppError("Destination backup already exists",409)
         server=backup_server_dir(root,{"server_id":spec["origin_id"],"server_name":spec["origin_name"]} if spec else {"server_id":peer_id,"server_name":str(peer.get("server_name") or peer_id)})
-        stage=safe_backup_child(server,".partial-remote-"+job_id)
+        stage=safe_backup_child(server,".partial-remote-"+job_id+("-"+uuid.uuid4().hex[:12] if retry else ""))
         stage.mkdir(mode=0o700)
         tx={"job_id":job_id,"peer_id":peer_id,"status":"receiving","root":destination_host_path(root),"stage":destination_host_path(stage),"versions":[]}
         if spec:
@@ -4600,21 +4624,37 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
 
 def replicate_backup(job,payload,server_dir,stamp):
     peer_id=payload["destination_server_id"]
-    peer=get_peer(peer_id)
-    # Dedicated staging folder contains only verified copies, not source appdata.
-    stage=server_dir/(".partial-send-"+job["id"])
-    stage.mkdir(mode=0o700)
-    expected=[]
+    stage=None
+    reserved=False
     try:
+        peer=get_peer(peer_id)
+        retry=payload.get("retry") is True
+        if retry:
+            # Reconcile a lost commit response before sending anything again.
+            result=signed_peer_json(peer_id,"/peer/backup/abort","POST",{"job_id":job["id"]},timeout=30)
+            if result.get("status")=="completed":
+                if {v["id"] for v in result.get("versions",[])}!={v["id"] for v in job["versions"]}:
+                    raise AppError("Remote completed inventory differs; manual review required",409)
+                job.update(remote_status="completed",remote_versions=result["versions"],remote_error="")
+                return
+            if result.get("status")!="aborted":
+                raise AppError("Previous transfer not safely aborted",409)
+        signed_peer_json(peer_id,"/peer/backup/preflight","POST",{"root":payload["remote_path"]},timeout=30)
+        # New private staging each attempt, never overwrite a prior partial.
+        stage=safe_backup_child(server_dir,".partial-send-"+job["id"]+"-"+uuid.uuid4().hex[:12])
+        stage.mkdir(mode=0o700)
+        expected=[]
         for v in job["versions"]:
             folder=host_to_local(v["path"])
-            verify_backup_folder(folder)
-            target=stage/backup_component(v["container_name"])
+            manifest=verify_backup_folder(folder)
+            if manifest["backup_id"]!=v["id"] or manifest["group_id"]!=job["id"]:
+                raise AppError("Local backup identity changed",409)
+            target=safe_backup_child(stage,backup_component(v["container_name"]))
             copy_snapshot(folder,target)
             expected.append({"id":v["id"],"container_name":v["container_name"],"manifest_sha256":backup_digest(target/"manifest.json")})
-        receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_path"]},timeout=60)
+        reserved=True
+        receiver=signed_peer_json(peer_id,"/peer/backup/reserve","POST",{"job_id":job["id"],"root":payload["remote_path"],"retry":retry},timeout=60)
         def transfer_progress(byte_count,percent):
-            # rsync progress2 is an estimate of transfer progress, not total job progress.
             now=time.monotonic()
             if now-transfer_progress.last>=1:
                 transfer_progress.last=now
@@ -4624,24 +4664,62 @@ def replicate_backup(job,payload,server_dir,stamp):
         run_rsync_local_path(stage,receiver,validate_ipv4(str(peer["lan_ip"])),final_pass=True,delete_destination=False,progress_callback=transfer_progress)
         backup_progress(job,"remote_verify","Waiting for destination checksum verification")
         result=signed_peer_json(peer_id,"/peer/backup/commit","POST",{"job_id":job["id"],"stamp":stamp,"versions":expected,"partial":bool(job.get("member_failures"))},timeout=TRANSFER_TIMEOUT)
-        if result.get("status")!="completed":
+        if result.get("status")!="completed" or {v["id"] for v in result.get("versions",[])}!={v["id"] for v in job["versions"]}:
             raise AppError("Remote backup publication not confirmed",409)
-        job["remote_versions"]=result["versions"]
-        job["remote_status"]="completed"
-        shutil.rmtree(stage)
+        job.update(remote_versions=result["versions"],remote_status="completed",remote_error="")
     except Exception as exc:
-        job["remote_status"]="unconfirmed"
+        job["remote_status"]="unconfirmed" if reserved else "failed"
         job["remote_error"]=str(exc)
-        try:
-            result=signed_peer_json(peer_id,"/peer/backup/abort","POST",{"job_id":job["id"]},timeout=60)
-            if result.get("status")=="completed":
-                job["remote_status"]="completed"
-                job["remote_versions"]=result["versions"]
-            elif result.get("status")=="aborted":
-                job["remote_status"]="failed"
-        except Exception:
-            pass
-        # Local verified backup is retained in all cases.
+        if reserved:
+            try:
+                result=signed_peer_json(peer_id,"/peer/backup/abort","POST",{"job_id":job["id"]},timeout=30)
+                if result.get("status")=="completed" and {v["id"] for v in result.get("versions",[])}=={v["id"] for v in job["versions"]}:
+                    job.update(remote_status="completed",remote_versions=result["versions"],remote_error="")
+                elif result.get("status")=="aborted":
+                    job["remote_status"]="failed"
+            except Exception:
+                pass
+    finally:
+        if stage is not None and stage.is_dir() and not stage.is_symlink():
+            # Only our disposable outgoing copy; original archives stay intact.
+            try:
+                assert_no_nested_mounts(stage)
+                shutil.rmtree(stage)
+            except Exception as exc:
+                job["remote_cleanup_warning"]=str(exc)
+        if job.get("remote_retry") and job.get("remote_status")!="completed":
+            job["remote_next_attempt"]=time.time()+300
+        backup_save(job)
+
+
+def retry_scheduled_remote_backups():
+    # Retry one pending copy at a time, without stopping containers again.
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction():
+            return
+        pending=[j for j in backup_records() if j.get("remote_retry") and j.get("remote_status") in {"failed","unconfirmed","transferring"} and j.get("status") in {"completed","completed_with_errors"} and j.get("versions") and j.get("remote_stamp") and float(j.get("remote_next_attempt",0))<=time.time()]
+        if not pending:
+            return
+        job=min(pending,key=lambda j:j["created_at"])
+        job["remote_previous_status"]=job["status"]
+        job.update(status="running",phase="remote_retry",remote_status="transferring",remote_next_attempt=time.time()+300)
+        backup_save(job)
+        threading.Thread(target=retry_remote_backup_worker,args=(job,),daemon=True).start()
+
+
+def retry_remote_backup_worker(job):
+    try:
+        # Recheck actual archive paths and server directory before sending.
+        folders=[host_to_local(v["path"]) for v in job["versions"]]
+        server_dir=folders[0].parent.parent
+        if any(f.parent.parent!=server_dir or f.name!=job["remote_stamp"] for f in folders):
+            raise AppError("Local backup group paths differ",409)
+        replicate_backup(job,{"destination_server_id":job["remote_destination"],"remote_path":job["remote_path"],"retry":True},server_dir,job["remote_stamp"])
+    except Exception as exc:
+        job.update(remote_status="failed",remote_error=str(exc),remote_next_attempt=time.time()+300)
+    finally:
+        job.update(status=job.pop("remote_previous_status","completed_with_errors"),phase="completed",detail="Verified local backups retained; remote "+str(job.get("remote_status")),units_done=None,units_total=None)
+        backup_save(job)
 
 
 def backup_stop_components(plans):
@@ -4807,17 +4885,17 @@ def backup_worker(job, payload):
             if any(p["network_provider"] and (p["id"] in missing or p["network_provider"] in missing) for p in plans):
                 job.update(remote_status="skipped",remote_error="Incomplete VPN dependency group; verified local archives retained")
             else:
-                job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"])
+                job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"],remote_stamp=stamp,remote_retry=bool(payload.get("schedule_id")),remote_next_attempt=time.time()+300)
                 backup_save(job)
                 replicate_backup(job,payload,server_dir,stamp)
-        if job["versions"] and not errors and not job["member_failures"]:
+        if job["versions"] and not errors and not job["member_failures"] and (not job.get("remote_retry") or job.get("remote_status")=="completed"):
             backup_progress(job,"retention","Checking retention policy")
             try:
                 backup_retention(job,payload)
             except Exception as exc:
                 job["retention_result"]="Retention skipped: "+str(exc)
         else:
-            job["retention_result"]="Skipped: incomplete backup or runtime recovery"
+            job["retention_result"]="Skipped: incomplete backup, runtime recovery or remote copy pending"
         status = "recovery_required" if errors else "completed_with_errors" if job["versions"] and job["member_failures"] else "completed" if job["versions"] else "failed"
         job.update(status=status,phase=status,detail=f"{len(job['versions'])} verified backup(s) published; {len(job['member_failures'])} member failure(s); {len(errors)} runtime recovery failure(s)",units_done=None,units_total=None)
         if errors:
@@ -4849,12 +4927,16 @@ def start_backup(payload):
         if active_source_job() or active_destination_transaction() or backup_active():
             raise AppError("Another operation is active or requires recovery",409)
         if payload.get("destination_server_id") != load_state()["server_id"]:
-            get_peer(str(payload.get("destination_server_id") or ""))
+            # Existing schedules retain local capture even if a peer was removed.
+            if not payload.get("schedule_id"):
+                get_peer(str(payload.get("destination_server_id") or ""))
             if not isinstance(payload.get("remote_path"),str) or not payload["remote_path"].startswith("/mnt/"):
                 raise AppError("Select a remote backup storage folder",400)
             if payload.get("remote_confirmed") is not True:
                 raise AppError("Remote backup requires trusted LAN confirmation",400)
-            signed_peer_json(payload["destination_server_id"],"/peer/backup/preflight","POST",{"root":payload["remote_path"]},timeout=60)
+            # Remote reachability must not prevent scheduled local capture.
+            if not payload.get("schedule_id"):
+                signed_peer_json(payload["destination_server_id"],"/peer/backup/preflight","POST",{"root":payload["remote_path"]},timeout=60)
         _, plans=backup_plan(payload)
         job = {"id":str(uuid.uuid4()),"container_names":[p["name"] for p in plans],"created_at":utc_now(),"status":"queued","phase":"queued","runtime":[],"containers":payload["container_ids"],"schedule_id":payload.get("schedule_id")}
         backup_save(job)
@@ -6411,6 +6493,10 @@ def start_restore(payload,remote_context=None):
 def recover_backups():
     for job in backup_records():
         if job.get("status") in {"queued","running","recovery_required"}:
+            if job.get("remote_previous_status") and not job.get("runtime"):
+                job.update(status=job.pop("remote_previous_status"),phase="interrupted",remote_status="unconfirmed",remote_next_attempt=time.time()+300)
+                backup_save(job)
+                continue
             if job.get("type") == "restore":
                 # Never auto-start a potentially half-restored workload on restart.
                 job.update(status="recovery_required",phase="interrupted",error="Interrupted restore: preserve original directories and recover manually")
