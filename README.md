@@ -16,3 +16,7 @@ The development tag is intentionally movable during testing. Every push runs reg
 Use disposable workloads, fresh agent identity and separate test backup roots. Never mount production agent appdata into the development instance. Stop other editions on participating hosts before operations; separate ports and appdata do not isolate Docker or host storage. Keep HTTP/rsync on trusted LAN only. Install matching development builds on peers. Existing recovery limitations remain unchanged.
 
 Initial development baseline: no new migration/backup/restore functionality yet.
+
+### Backup failure isolation and history logs
+
+Verified archives are published independently of original runtime recovery. Individual archive failures are recorded and the remaining safely stopped members continue. A failed stop skips related shared-storage/VPN components; preflight remains strict. Partial groups cannot be group-restored; incomplete VPN groups are not replicated remotely. Retention is skipped on partial/recovery failures. Recovery-required still blocks new operations. Failed partial files remain hidden for diagnosis. Log refresh preserves scroll position and expanded state, with optional follow and copy (manual selection on HTTP). Up to 5,000 recent events are retained.

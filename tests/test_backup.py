@@ -580,3 +580,47 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(updated["network_dependencies"],data["network_dependencies"])
             with self.assertRaises(m.AppError):
                 m.group_restore_order([{"container_id":"consumer","container_name":"consumer","network_provider":"provider"}])
+
+
+class PartialBackupTests(unittest.TestCase):
+    def test_stop_components_keep_shared_storage_and_vpn_together(self):
+        from unittest.mock import patch
+        plans=[{"id":"a","mounts":[{"source":"/mnt/user/appdata/shared"}],"network_provider":None},
+               {"id":"b","mounts":[],"network_provider":"a"},
+               {"id":"c","mounts":[{"source":"/mnt/user/appdata/shared/sub"}],"network_provider":None},
+               {"id":"d","mounts":[{"source":"/mnt/user/appdata/other"}],"network_provider":None}]
+        with patch.object(m,"host_to_local",side_effect=Path):
+            groups=m.backup_stop_components(plans)
+        self.assertEqual(groups["b"],{"a","b","c"})
+        self.assertEqual(groups["d"],{"d"})
+
+    def test_worker_keeps_verified_members_on_archive_and_runtime_failure(self):
+        from unittest.mock import MagicMock, patch
+        from contextlib import ExitStack
+        import uuid
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root=Path(tmp)/"mnt/user/backups"
+            plans=[{"id":x,"name":x,"mounts":[],"network_provider":None,"running":True,"restart":{"Name":"always"}} for x in ("good","bad","last")]
+            client=MagicMock()
+            client.inspect_container.return_value={"State":{"Running":False}}
+            job={"id":str(uuid.uuid4()),"created_at":"now"}
+            def capture(job,payload,client,server,server_dir,stage,stamp,index,plans,p):
+                folder=stage/p["name"];folder.mkdir()
+                if p["name"]=="bad":raise OSError("archive failure")
+                parent=server_dir/p["name"];parent.mkdir()
+                return folder,parent/stamp,{"backup_id":p["id"],"container_id":p["id"],"container_name":p["name"],"files":[]}
+            for name,value in {"HOST_PREFIX":Path(tmp),"DATA_DIR":Path(tmp)/"data"}.items():stack.enter_context(patch.object(m,name,value))
+            stack.enter_context(patch.object(m,"backup_plan",return_value=(root,plans)))
+            stack.enter_context(patch.object(m,"load_state",return_value={"server_id":"local","server_name":"Tower"}))
+            stack.enter_context(patch.object(m,"DockerClient",return_value=client))
+            stack.enter_context(patch.object(m,"backup_capture_member",side_effect=capture))
+            stack.enter_context(patch.object(m,"backup_recover_runtime",return_value=["bad: unhealthy"]))
+            # Redirect only the shared lock open; actual JSON writes use Path.open.
+            stack.enter_context(patch.object(m,"open",create=True,side_effect=lambda *args,**kw:__import__("builtins").open(Path(tmp)/"lock","a")))
+            m.backup_worker(job,{"destination_server_id":"local"})
+            self.assertEqual(job["status"],"recovery_required")
+            self.assertEqual([x["container_name"] for x in job["versions"]],["good","last"])
+            self.assertEqual(job["member_failures"][0]["container_name"],"bad")
+            self.assertTrue(job["runtime"])
+            self.assertTrue(m.backup_active())
+            self.assertTrue((Path(tmp)/job["versions"][0]["path"].lstrip("/")).is_dir())

@@ -3428,7 +3428,7 @@ def clear_backup_operation_logs():
             raise AppError("Wait for active operations or resolve recovery before clearing logs",409)
         cleared=0
         for job in backup_records():
-            if job.get("status") in {"completed","failed","rolled_back"} and not job.get("runtime") and not job.get("history_hidden"):
+            if job.get("status") in {"completed","completed_with_errors","failed","rolled_back"} and not job.get("runtime") and not job.get("history_hidden"):
                 job["history_hidden"]=True
                 job.pop("events",None)
                 backup_save(job)
@@ -3453,7 +3453,7 @@ def backup_save(job):
         event={"phase":job.get("phase","queued"),"detail":job.get("detail",""),"status":job.get("status","queued")}
         if not events or any(events[-1].get(k)!=v for k,v in event.items()):
             events.append({**event,"at":job["updated_at"]})
-            job["events"]=events[-200:]
+            job["events"]=events[-5000:]
     atomic_write_json(backup_root() / (job["id"] + ".json"), job)
 
 
@@ -3666,7 +3666,7 @@ def backup_recover_runtime(job):
             client.set_restart_policy(cid, entry["restart"])
         except Exception as exc:
             failed.add(entry["id"])
-            errors.append(f"{entry['id']}: {exc}")
+            errors.append(f"{entry.get('name',entry['id'])} ({entry['id']}): {exc}")
     return errors
 
 
@@ -4001,7 +4001,7 @@ def delete_backup_version(version):
     if version["id"] in backup_pins():
         raise AppError("Protected backup version; unpin it first",409)
     folder=host_to_local(version["path"])
-    if any(job.get("status")!="completed" and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
+    if any(job.get("status") not in {"completed","completed_with_errors"} and any(v.get("id")==version["id"] for v in job.get("versions",[])) for job in backup_records()):
         raise AppError("Incomplete backup group is protected",409)
     # Group references must never silently become invalid.
     group=safe_backup_child(safe_backup_child(folder.parent.parent,"_backup_groups"),folder.name+".json")
@@ -4528,6 +4528,77 @@ def replicate_backup(job,payload,server_dir,stamp):
         # Local verified backup is retained in all cases.
 
 
+def backup_stop_components(plans):
+    groups = {p["id"]: {p["id"]} for p in plans}
+    def merge(a,b):
+        joined=groups[a]|groups[b]
+        for cid in joined:
+            groups[cid]=joined
+    for i,p in enumerate(plans):
+        if p.get("network_provider") in groups:
+            merge(p["id"],p["network_provider"])
+        for q in plans[:i]:
+            if any(paths_overlap(host_to_local(x["source"]),host_to_local(y["source"])) for x in p["mounts"] for y in q["mounts"]):
+                merge(p["id"],q["id"])
+    return groups
+
+
+def backup_member_failure(job,p,phase,error):
+    entry={"container_id":p["id"],"container_name":p["name"],"phase":phase,"error":str(error)}
+    job.setdefault("member_failures",[]).append(entry)
+    backup_progress(job,phase,"FAILED "+p["name"]+": "+str(error))
+
+
+def backup_capture_member(job, payload, client, server, server_dir, stage, stamp, index, plans, p):
+    backup_progress(job,"archiving","Capturing "+p["name"],index,len(plans))
+    component = backup_component(p["name"])
+    folder = stage / component
+    folder.mkdir(mode=0o700)
+    atomic_write_json(folder / "container.json", p["inspect"])
+    name, xml = find_saved_template(p["name"])
+    if xml:
+        (folder / ("my-" + component + ".xml")).write_text(xml, encoding="utf-8")
+    manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"runtime_dependencies":p.get("runtime_dependencies",[]),"network_provider":p.get("network_provider"),"files":[]}
+    seen = {}
+    for m in p["mounts"]:
+        source = m["source"]
+        if source not in seen:
+            local = host_to_local(source)
+            assert_no_nested_mounts(local)
+            category = "volumes" if m["type"] == "volume" else "appdata" if "/appdata/" in source else "external-mounts"
+            sub = folder / category
+            sub.mkdir(mode=0o700, exist_ok=True)
+            archive = sub / (backup_component(local.name) + "-" + str(len(seen)+1) + ".tar.gz")
+            backup_progress(job,"archiving",p["name"]+": "+source,index,len(plans))
+            subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-czf",str(archive),"-C",str(local.parent),"--",local.name],check=True,timeout=TRANSFER_TIMEOUT)
+            seen[source] = str(archive.relative_to(folder))
+        manifest["mounts"].append({**m,"archive":seen[source]})
+    if payload.get("exact_images"):
+        image = str(p["inspect"].get("Image") or "")
+        if not IMAGE_ID_RE.fullmatch(image):
+            raise AppError("Invalid source image identity",409)
+        archive = folder / (component + "-image.tar")
+        backup_progress(job,"archiving","Saving exact image for "+p["name"],index,len(plans))
+        subprocess.run(["docker","image","save","-o",str(archive),image],check=True,timeout=TRANSFER_TIMEOUT)
+        manifest["image_archive"] = archive.name
+    atomic_write_json(folder / "networks.json", network_blueprint(client, p["inspect"]))
+    (folder / "backup.log").write_text("Archive capture completed; SHA-256 verification follows.\n",encoding="utf-8")
+    for file in sorted(folder.rglob("*")):
+        if file.is_file():
+            os.chmod(file,0o600)
+            manifest["files"].append({"name":str(file.relative_to(folder)),"sha256":backup_digest(file),"bytes":file.stat().st_size})
+    atomic_write_json(folder / "manifest.json", manifest)
+    (folder / "checksums.sha256").write_text("".join(x["sha256"]+"  "+x["name"]+"\n" for x in manifest["files"]),encoding="utf-8")
+    backup_progress(job,"verifying","Verifying "+p["name"],index,len(plans))
+    verify_backup_folder(folder)
+    parent = safe_backup_child(server_dir, component)
+    parent.mkdir(mode=0o700,exist_ok=True)
+    final = safe_backup_child(parent, stamp)
+    if final.exists():
+        raise AppError("Backup version already exists",409)
+    return folder,final,manifest
+
+
 def backup_worker(job, payload):
     import fcntl
     lock = None
@@ -4545,95 +4616,89 @@ def backup_worker(job, payload):
         job.update(status="running", phase="stopping", runtime=[], source_server=server["server_name"], backup_root=destination_host_path(root), versions=[])
         backup_save(job)
         client = DockerClient()
-        job["runtime"]=[{k:p[k] for k in ("id","running","restart","network_provider")} for p in plans]
-        backup_save(job)
+        job["member_failures"] = []
+        job["runtime"] = []
+        # Components share a network namespace or storage. If one cannot stop,
+        # no member of that component may be archived while a writer is live.
+        components = backup_stop_components(plans)
+        blocked = set()
+        touched = set()
         for p in reversed(plans):
+            cid = p["id"]
+            if cid in blocked:
+                continue
             backup_progress(job,"stopping","Stopping "+p["name"])
-            client.set_restart_policy(p["id"], {"Name":"no","MaximumRetryCount":0})
-            if p["running"]:
-                client.stop_container(p["id"])
-            if (client.inspect_container(p["id"]).get("State") or {}).get("Running"):
-                raise AppError("Backup source did not stop", 409)
-        job["phase"] = "archiving"
-        backup_save(job)
+            touched.add(cid)
+            job["runtime"] = [{k:q[k] for k in ("id","name","running","restart","network_provider")} for q in plans if q["id"] in touched]
+            backup_save(job)
+            try:
+                client.set_restart_policy(cid, {"Name":"no","MaximumRetryCount":0})
+                if p["running"]:
+                    client.stop_container(cid)
+                if (client.inspect_container(cid).get("State") or {}).get("Running"):
+                    raise AppError("Backup source did not stop",409)
+            except Exception as exc:
+                blocked.update(components[cid])
+                backup_member_failure(job,p,"stop",exc)
         versions = []
         for index,p in enumerate(plans):
-            backup_progress(job,"archiving","Capturing "+p["name"],index,len(plans))
-            component = backup_component(p["name"])
-            folder = stage / component
-            folder.mkdir(mode=0o700)
-            atomic_write_json(folder / "container.json", p["inspect"])
-            name, xml = find_saved_template(p["name"])
-            if xml:
-                (folder / ("my-" + component + ".xml")).write_text(xml, encoding="utf-8")
-            manifest = {"schema":2,"format":"vfe-docker-backup","backup_id":str(uuid.uuid4()),"group_id":job["id"],"created_at":utc_now(),"server_id":server["server_id"],"server_name":server["server_name"],"container_name":p["name"],"container_id":p["id"],"image":(p["inspect"].get("Config") or {}).get("Image"),"image_id":p["inspect"].get("Image"),"running":p["running"],"mounts":[],"runtime_dependencies":p.get("runtime_dependencies",[]),"network_provider":p.get("network_provider"),"files":[]}
-            seen = {}
-            for m in p["mounts"]:
-                source = m["source"]
-                if source not in seen:
-                    local = host_to_local(source)
-                    assert_no_nested_mounts(local)
-                    category = "volumes" if m["type"] == "volume" else "appdata" if "/appdata/" in source else "external-mounts"
-                    sub = folder / category
-                    sub.mkdir(mode=0o700, exist_ok=True)
-                    archive = sub / (backup_component(local.name) + "-" + str(len(seen)+1) + ".tar.gz")
-                    backup_progress(job,"archiving",p["name"]+": "+source,index,len(plans))
-                    subprocess.run(["tar","--acls","--xattrs","--numeric-owner","-czf",str(archive),"-C",str(local.parent),"--",local.name],check=True,timeout=TRANSFER_TIMEOUT)
-                    seen[source] = str(archive.relative_to(folder))
-                manifest["mounts"].append({**m,"archive":seen[source]})
-            if payload.get("exact_images"):
-                image = str(p["inspect"].get("Image") or "")
-                if not IMAGE_ID_RE.fullmatch(image):
-                    raise AppError("Invalid source image identity",409)
-                archive = folder / (component + "-image.tar")
-                backup_progress(job,"archiving","Saving exact image for "+p["name"],index,len(plans))
-                subprocess.run(["docker","image","save","-o",str(archive),image],check=True,timeout=TRANSFER_TIMEOUT)
-                manifest["image_archive"] = archive.name
-            atomic_write_json(folder / "networks.json", network_blueprint(client, p["inspect"]))
-            (folder / "backup.log").write_text("Archive capture completed; SHA-256 verification follows.\n",encoding="utf-8")
-            for file in sorted(folder.rglob("*")):
-                if file.is_file():
-                    os.chmod(file,0o600)
-                    manifest["files"].append({"name":str(file.relative_to(folder)),"sha256":backup_digest(file),"bytes":file.stat().st_size})
-            atomic_write_json(folder / "manifest.json", manifest)
-            (folder / "checksums.sha256").write_text("".join(x["sha256"]+"  "+x["name"]+"\n" for x in manifest["files"]),encoding="utf-8")
-            backup_progress(job,"verifying","Verifying "+p["name"],index,len(plans))
-            verify_backup_folder(folder)
-            parent = safe_backup_child(server_dir, component)
-            parent.mkdir(mode=0o700,exist_ok=True)
-            final = safe_backup_child(parent, stamp)
-            if final.exists():
-                raise AppError("Backup version already exists",409)
-            versions.append((folder,final,manifest))
+            if p["id"] in blocked:
+                if not any(f["container_id"]==p["id"] for f in job["member_failures"]):
+                    backup_member_failure(job,p,"skipped","Related container could not be stopped safely")
+                continue
+            try:
+                versions.append(backup_capture_member(job,payload,client,server,server_dir,stage,stamp,index,plans,p))
+            except Exception as exc:
+                backup_member_failure(job,p,"archive",exc)
         backup_progress(job,"restarting","Recovering original container runtime")
         errors = backup_recover_runtime(job)
-        if errors:
-            raise AppError("Source runtime recovery failed: " + "; ".join(errors),500)
-        job["runtime"] = []
+        job["recovery_errors"] = errors
+        if not errors:
+            job["runtime"] = []
         backup_save(job)
         backup_progress(job,"publishing","Publishing verified backup versions")
-        group = safe_backup_child(server_dir, "_backup_groups")
-        group.mkdir(mode=0o700,exist_ok=True)
-        group_file = safe_backup_child(group, stamp+".json")
-        if group_file.exists():
-            raise AppError("Backup group already exists",409)
-        for folder,final,manifest in versions:
-            folder.rename(final)
-            job["versions"].append({"id":manifest["backup_id"],"container_name":manifest["container_name"],"server_name":server["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in manifest["files"])})
-            backup_save(job)
-        atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"],"network_dependencies":[{"container_id":p["id"],"provider_id":p["network_provider"]} for p in plans if p["network_provider"]]})
-        stage.rmdir()
-        job.update(phase="retention",archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
-        if payload.get("destination_server_id")!=server["server_id"]:
-            job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"])
-            backup_save(job)
-            replicate_backup(job,payload,server_dir,stamp)
-        backup_progress(job,"retention","Checking retention policy")
-        try:
-            backup_retention(job,payload)
-        except Exception as exc:
-            job["retention_result"]="Retention skipped: "+str(exc)
-        job.update(status="completed",phase="completed",detail="Local backup verified",units_done=None,units_total=None)
+        if versions:
+            group = safe_backup_child(server_dir, "_backup_groups")
+            group.mkdir(mode=0o700,exist_ok=True)
+            group_file = safe_backup_child(group, stamp+".json")
+            if group_file.exists():
+                raise AppError("Backup group already exists",409)
+            for folder,final,manifest in versions:
+                try:
+                    folder.rename(final)
+                except Exception as exc:
+                    backup_member_failure(job,{"id":manifest["container_id"],"name":manifest["container_name"]},"publish",exc)
+                    continue
+                job["versions"].append({"id":manifest["backup_id"],"container_name":manifest["container_name"],"server_name":server["server_name"],"path":destination_host_path(final),"bytes":sum(x["bytes"] for x in manifest["files"])})
+                backup_save(job)
+            atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"],"partial":bool(job["member_failures"]),"network_dependencies":[{"container_id":p["id"],"provider_id":p["network_provider"]} for p in plans if p["network_provider"]]})
+            job.update(archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
+        if not any(stage.iterdir()):
+            stage.rmdir()
+        else:
+            job["partial_path"] = destination_host_path(stage)
+        if job["versions"] and payload.get("destination_server_id")!=server["server_id"]:
+            # An incomplete network group cannot be represented safely by the
+            # existing remote commit protocol. Independent failures can transfer.
+            missing={f["container_id"] for f in job["member_failures"]}
+            if any(p["network_provider"] and (p["id"] in missing or p["network_provider"] in missing) for p in plans):
+                job.update(remote_status="skipped",remote_error="Incomplete VPN dependency group; verified local archives retained")
+            else:
+                job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"])
+                backup_save(job)
+                replicate_backup(job,payload,server_dir,stamp)
+        if job["versions"] and not errors and not job["member_failures"]:
+            backup_progress(job,"retention","Checking retention policy")
+            try:
+                backup_retention(job,payload)
+            except Exception as exc:
+                job["retention_result"]="Retention skipped: "+str(exc)
+        else:
+            job["retention_result"]="Skipped: incomplete backup or runtime recovery"
+        status = "recovery_required" if errors else "completed_with_errors" if job["versions"] and job["member_failures"] else "completed" if job["versions"] else "failed"
+        job.update(status=status,phase=status,detail=f"{len(job['versions'])} verified backup(s) published; {len(job['member_failures'])} member failure(s); {len(errors)} runtime recovery failure(s)",units_done=None,units_total=None)
+        if errors:
+            job["error"]="Source runtime recovery failed: "+"; ".join(errors)
     except Exception as exc:
         backup_progress(job,"recovering","Recovering original runtime after backup failure")
         errors = backup_recover_runtime(job)
@@ -5794,6 +5859,8 @@ def plan_group_restore(payload):
     data=json.loads(group.read_text())
     if data.get("format")!="vfe-backup-group" or data.get("group_id")!=first["group_id"]:
         raise AppError("Invalid group manifest",409)
+    if data.get("partial"):
+        raise AppError("Group recovery requires a complete backup; use eligible individual archives",409)
     versions=data.get("versions",[])
     if not isinstance(versions,list) or not 2<=len(versions)<=100:
         raise AppError("Group restore requires a complete multi-container backup",409)
@@ -6221,7 +6288,7 @@ def recover_backups():
                 backup_save(job)
                 continue
             errors = backup_recover_runtime(job)
-            job.update(status="recovery_required" if errors else "failed",phase="interrupted",recovery_errors=errors)
+            job.update(status="recovery_required" if errors else "completed_with_errors" if job.get("versions") else "failed",phase="interrupted",recovery_errors=errors)
             if not errors:
                 job["runtime"] = []
             backup_save(job)

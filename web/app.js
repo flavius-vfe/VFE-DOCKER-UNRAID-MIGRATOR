@@ -980,21 +980,44 @@ async function loadBackupContainers(){
   }catch(e){flash(e.message,"bad");}
 }
 let backupPollTimer=null, backupPollBusy=false, trackedBackupId=null, backupSeenActive=new Set(), backupExpanded=new Set();
-const backupTerminal=j=>["completed","failed","rolled_back","recovery_required"].includes(j.status);
+const backupTerminal=j=>["completed","completed_with_errors","failed","rolled_back","recovery_required"].includes(j.status);
 function renderConfigurationReports(job){
   return (job.configuration_reports||[]).map(r=>'<section class="configuration-report"><strong>Configuration verification · '+escapeHtml(r.container)+'</strong><div>'+Object.entries(r.checks||{}).map(([k,v])=>'<div class="configuration-check '+(v==="matched"?"configuration-match":"configuration-mismatch")+'">'+escapeHtml(k)+' — '+escapeHtml(v)+'</div>').join("")+'</div><small>Runtime health: '+escapeHtml(r.runtime_health==="not_tested"?"Not tested at creation":r.runtime_health||"Unknown")+'</small></section>').join("");
 }
 function renderBackupOperations(jobs){
   const root=$("backupHistory");
-  root.querySelectorAll("details[data-job]").forEach(d=>{if(d.open)backupExpanded.add(d.dataset.job);else backupExpanded.delete(d.dataset.job);});
+  const oldLogs=new Map([...root.querySelectorAll("details[data-job]")].map(d=>[d.dataset.job,d]));
+  const fingerprint=JSON.stringify(jobs);
+  if(root.dataset.renderedJobs===fingerprint)return;
+  root.dataset.renderedJobs=fingerprint;
   root.innerHTML=jobs.map(j=>{
-    const active=!backupTerminal(j), warning=j.status==="recovery_required"||(j.remote_status&&j.remote_status!=="completed"&&!active);
+    const active=!backupTerminal(j), warning=j.status==="completed_with_errors"||j.status==="recovery_required"||(j.remote_status&&j.remote_status!=="completed"&&!active);
     const status=j.status==="completed"&&warning?"Local completed / remote "+j.remote_status:j.status;
     const units=Number.isFinite(j.units_done)&&Number.isFinite(j.units_total)&&j.units_total>0;
     const title=(j.type==="restore"?"Restore":"Backup")+" · "+(j.container_name||(j.container_names||[]).join(", ")||"")+(j.type==="restore"&&j.destination_server_name?" → "+j.destination_server_name:"");
     const progress=active?(units?'<progress max="'+j.units_total+'" value="'+Math.max(0,Math.min(j.units_total,j.units_done))+'"></progress><small>'+escapeHtml(j.phase==="remote_transfer"?"Estimated transfer: "+j.units_done+"%":j.units_done+" / "+j.units_total+" items in phase")+'</small>':'<progress></progress><small>Working…</small>'):"";
-    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.backup_origin_server_name?"Backup origin: "+j.backup_origin_server_name:"",j.destination_server_name?"Restore destination: "+j.destination_server_name:"",j.restored_networks?"Restored networks: "+Object.keys(j.restored_networks).join(", "):"",j.created_network_name?"Network creation attempted: "+j.created_network_name+(j.created_network_id?" (created; retained)":" (check Docker inventory)"):"",j.archive_path,j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.template_note,j.configuration_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.deleted_original_paths||[]).map(p=>"Deleted original contents: "+p),...(j.cleanup_errors||[]),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small>'+renderConfigurationReports(j)+'<details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><pre class="job-logs">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
+    return '<article class="job-card backup-operation '+(active?"operation-active":warning?"operation-warn":j.status==="completed"?"operation-good":"operation-failed")+'"><div class="job-main"><strong>'+escapeHtml(title)+'</strong><p><strong>'+escapeHtml(status)+'</strong> · '+escapeHtml(j.phase)+'</p><small>'+escapeHtml(new Date(j.created_at).toLocaleString())+'</small><p>'+escapeHtml(j.detail||"")+'</p>'+progress+'<small>'+escapeHtml([j.backup_origin_server_name?"Backup origin: "+j.backup_origin_server_name:"",j.destination_server_name?"Restore destination: "+j.destination_server_name:"",j.restored_networks?"Restored networks: "+Object.keys(j.restored_networks).join(", "):"",j.created_network_name?"Network creation attempted: "+j.created_network_name+(j.created_network_id?" (created; retained)":" (check Docker inventory)"):"",j.archive_path,j.partial_path?"Unpublished partial files: "+j.partial_path:"",j.versions?"Verified archives: "+j.versions.length:"",...(j.member_failures||[]).map(f=>f.container_name+" ("+f.phase+"): "+f.error),j.error,j.remote_status?"Remote: "+j.remote_status:"",j.remote_error,j.recovery_note,j.template_note,j.configuration_note,j.retention_result,...(j.preserved_paths||[]).map(p=>"Preserved original: "+p),...(j.deleted_original_paths||[]).map(p=>"Deleted original contents: "+p),...(j.cleanup_errors||[]),...(j.recovery_errors||[])].filter(Boolean).join(" · "))+'</small>'+renderConfigurationReports(j)+'<details data-job="'+escapeHtml(j.id)+'" '+(backupExpanded.has(j.id)||active?"open":"")+'><summary>Operation log</summary><div class="backup-log-controls"><label><input type="checkbox" data-follow-log checked> Follow new messages</label> <button type="button" class="secondary" data-copy-log>Copy log</button></div><pre class="job-logs" tabindex="0">'+escapeHtml((j.events||[]).map(e=>new Date(e.at).toLocaleTimeString()+" · "+e.phase+" · "+e.detail).join("\n")||"No detailed events recorded.")+'</pre></details></div></article>';
   }).join("")||'<p class="muted">No operation logs.</p>';
+  root.querySelectorAll("details[data-job]").forEach(d=>{
+    const old=oldLogs.get(d.dataset.job);
+    if(old){
+      const pre=old.querySelector("pre"), next=d.querySelector("pre");
+      const top=pre.scrollTop, left=pre.scrollLeft;
+      const follow=old.querySelector("[data-follow-log]").checked && pre.scrollHeight-pre.clientHeight-top<24;
+      if(pre.textContent!==next.textContent)pre.textContent=next.textContent;
+      d.replaceWith(old);
+      pre.scrollTop=follow?pre.scrollHeight:top;
+      pre.scrollLeft=left;
+    }else{
+      const pre=d.querySelector("pre");
+      d.querySelector("[data-follow-log]").onchange=e=>{if(e.target.checked)pre.scrollTop=pre.scrollHeight;};
+      d.querySelector("[data-copy-log]").onclick=()=>{
+        // HTTP LAN: clipboard API may be unavailable. Select log text for manual copy.
+        const select=()=>{const range=document.createRange();range.selectNodeContents(pre);const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);flash("Log selected. Press Ctrl+C to copy.");};
+        if(navigator.clipboard?.writeText)navigator.clipboard.writeText(pre.textContent).then(()=>flash("Log copied.")).catch(select);else select();
+      };
+    }
+  });
 }
 async function pollBackupOperations(){
   if(backupPollBusy||state.currentView!=="backup-history")return;
