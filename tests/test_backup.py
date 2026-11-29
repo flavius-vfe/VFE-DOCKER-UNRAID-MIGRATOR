@@ -746,3 +746,40 @@ class ScheduledRemoteBackupTests(unittest.TestCase):
         with patch.object(m,"backup_records",return_value=[{"remote_retry":True,"remote_status":"failed","versions":[{"id":"good"}]}]):
             with self.assertRaises(m.AppError):
                 m.delete_backup_version({"id":"good","path":"/mnt/user/backups/good"})
+
+
+class RemoteRetryLimitTests(unittest.TestCase):
+    def pending(self,count=0):
+        return {"remote_retry":True,"remote_retry_count":count,"remote_status":"failed","status":"completed","versions":[{"id":"good"}],"remote_stamp":"stamp"}
+
+    def test_fifteen_minute_interval(self):
+        job=self.pending()
+        m.update_remote_retry_deadline(job,now=1000)
+        self.assertEqual(job["remote_next_attempt"],1900)
+        self.assertFalse(m.remote_retry_due(job,1899))
+        self.assertTrue(m.remote_retry_due(job,1900))
+
+    def test_twenty_fourth_retry_exhausts_budget(self):
+        job=self.pending(23)
+        m.update_remote_retry_deadline(job,now=0)
+        self.assertTrue(m.remote_retry_due(job,900))
+        job["remote_retry_count"]=24
+        m.update_remote_retry_deadline(job,now=900)
+        self.assertTrue(job["remote_retry_exhausted"])
+        self.assertIsNone(job["remote_next_attempt"])
+        self.assertFalse(m.remote_retry_due(job,999999))
+        self.assertEqual(job["remote_status"],"failed")
+
+    def test_success_on_final_retry_is_not_exhausted(self):
+        job=self.pending(24)
+        job["remote_status"]="completed"
+        m.update_remote_retry_deadline(job,now=1000)
+        self.assertFalse(job.get("remote_retry_exhausted",False))
+        self.assertIsNone(job["remote_next_attempt"])
+
+    def test_exhausted_local_archive_remains_protected(self):
+        job=self.pending(24)
+        m.update_remote_retry_deadline(job,now=1000)
+        with patch.object(m,"backup_records",return_value=[job]):
+            with self.assertRaises(m.AppError):
+                m.delete_backup_version({"id":"good","path":"/mnt/user/backups/good"})

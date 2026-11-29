@@ -4622,6 +4622,33 @@ def remote_backup_endpoint(path,payload,peer_id,peer):
     return {"ok":True,"status":"completed","versions":tx["versions"]}
 
 
+REMOTE_RETRY_INTERVAL = 15 * 60
+REMOTE_RETRY_LIMIT = 24
+
+
+def update_remote_retry_deadline(job, now=None):
+    if not job.get("remote_retry"):
+        return
+    count=int(job.get("remote_retry_count",0))
+    if job.get("remote_status")=="completed":
+        job["remote_next_attempt"]=None
+    elif count>=REMOTE_RETRY_LIMIT:
+        # Preserve the actual transfer outcome, including uncertain commits.
+        job["remote_retry_exhausted"]=True
+        job["remote_next_attempt"]=None
+    else:
+        job["remote_next_attempt"]=(time.time() if now is None else now)+REMOTE_RETRY_INTERVAL
+
+
+def remote_retry_due(job, now):
+    return (job.get("remote_retry") and not job.get("remote_retry_exhausted")
+            and int(job.get("remote_retry_count",0))<REMOTE_RETRY_LIMIT
+            and job.get("remote_status") in {"failed","unconfirmed","transferring"}
+            and job.get("status") in {"completed","completed_with_errors"}
+            and bool(job.get("versions")) and bool(job.get("remote_stamp"))
+            and float(job.get("remote_next_attempt") or 0)<=now)
+
+
 def replicate_backup(job,payload,server_dir,stamp):
     peer_id=payload["destination_server_id"]
     stage=None
@@ -4687,8 +4714,7 @@ def replicate_backup(job,payload,server_dir,stamp):
                 shutil.rmtree(stage)
             except Exception as exc:
                 job["remote_cleanup_warning"]=str(exc)
-        if job.get("remote_retry") and job.get("remote_status")!="completed":
-            job["remote_next_attempt"]=time.time()+300
+        update_remote_retry_deadline(job)
         backup_save(job)
 
 
@@ -4697,12 +4723,15 @@ def retry_scheduled_remote_backups():
     with MIGRATION_START_LOCK:
         if active_source_job() or active_destination_transaction():
             return
-        pending=[j for j in backup_records() if j.get("remote_retry") and j.get("remote_status") in {"failed","unconfirmed","transferring"} and j.get("status") in {"completed","completed_with_errors"} and j.get("versions") and j.get("remote_stamp") and float(j.get("remote_next_attempt",0))<=time.time()]
+        now=time.time()
+        pending=[j for j in backup_records() if remote_retry_due(j,now)]
         if not pending:
             return
         job=min(pending,key=lambda j:j["created_at"])
         job["remote_previous_status"]=job["status"]
-        job.update(status="running",phase="remote_retry",remote_status="transferring",remote_next_attempt=time.time()+300)
+        # Persist the attempt before starting the worker, including across crashes.
+        job.update(status="running",phase="remote_retry",remote_status="transferring",remote_retry_count=int(job.get("remote_retry_count",0))+1,remote_next_attempt=None)
+        job["detail"]=f"Remote retry {job['remote_retry_count']}/{REMOTE_RETRY_LIMIT}"
         backup_save(job)
         threading.Thread(target=retry_remote_backup_worker,args=(job,),daemon=True).start()
 
@@ -4716,9 +4745,14 @@ def retry_remote_backup_worker(job):
             raise AppError("Local backup group paths differ",409)
         replicate_backup(job,{"destination_server_id":job["remote_destination"],"remote_path":job["remote_path"],"retry":True},server_dir,job["remote_stamp"])
     except Exception as exc:
-        job.update(remote_status="failed",remote_error=str(exc),remote_next_attempt=time.time()+300)
+        job.update(remote_status="failed",remote_error=str(exc))
+        update_remote_retry_deadline(job)
     finally:
-        job.update(status=job.pop("remote_previous_status","completed_with_errors"),phase="completed",detail="Verified local backups retained; remote "+str(job.get("remote_status")),units_done=None,units_total=None)
+        update_remote_retry_deadline(job)
+        detail="Verified local backups retained; remote "+str(job.get("remote_status"))
+        if job.get("remote_retry_exhausted"):
+            detail+="; automatic retries stopped (24/24)"
+        job.update(status=job.pop("remote_previous_status","completed_with_errors"),phase="completed",detail=detail,units_done=None,units_total=None)
         backup_save(job)
 
 
@@ -4885,7 +4919,7 @@ def backup_worker(job, payload):
             if any(p["network_provider"] and (p["id"] in missing or p["network_provider"] in missing) for p in plans):
                 job.update(remote_status="skipped",remote_error="Incomplete VPN dependency group; verified local archives retained")
             else:
-                job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"],remote_stamp=stamp,remote_retry=bool(payload.get("schedule_id")),remote_next_attempt=time.time()+300)
+                job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"],remote_stamp=stamp,remote_retry=bool(payload.get("schedule_id")),remote_retry_count=0,remote_next_attempt=time.time()+REMOTE_RETRY_INTERVAL)
                 backup_save(job)
                 replicate_backup(job,payload,server_dir,stamp)
         if job["versions"] and not errors and not job["member_failures"] and (not job.get("remote_retry") or job.get("remote_status")=="completed"):
@@ -6494,7 +6528,8 @@ def recover_backups():
     for job in backup_records():
         if job.get("status") in {"queued","running","recovery_required"}:
             if job.get("remote_previous_status") and not job.get("runtime"):
-                job.update(status=job.pop("remote_previous_status"),phase="interrupted",remote_status="unconfirmed",remote_next_attempt=time.time()+300)
+                job.update(status=job.pop("remote_previous_status"),phase="interrupted",remote_status="unconfirmed")
+                update_remote_retry_deadline(job)
                 backup_save(job)
                 continue
             if job.get("type") == "restore":
