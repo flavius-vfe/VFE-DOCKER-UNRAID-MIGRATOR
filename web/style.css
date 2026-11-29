@@ -299,3 +299,17 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
 .backup-catalog-compact .backup-version button{font-size:.87rem}
 .backup-discovery-toolbar small,.backup-discovery-toolbar button{font-size:.9rem}
 .backup-catalog-compact .failed-backup-catalog>summary{font-size:1rem}
+
+/* Create Docker backup: match the compact Discover Backups tiles. */
+#view-backup > .panel{container-type:inline-size}
+#backupContainers.mapping-list{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0;align-items:stretch}
+#backupContainers .check-row{min-width:0;margin:0;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,.015);font-size:.96rem;line-height:1.35;cursor:pointer;box-sizing:border-box}
+#backupContainers .check-row span{min-width:0;flex:1;overflow-wrap:anywhere}
+#backupContainers .check-row small{font-size:.87rem;line-height:1.4;color:var(--muted)}
+#backupContainers .check-row input{accent-color:#ff902e}
+#backupContainers .check-row:hover{background:rgba(255,255,255,.045)}
+#backupContainers .check-row:has(input:checked){border-color:#ff902e;background:rgba(255,144,46,.07)}
+#backupContainers .check-row:focus-within{outline:2px solid #ff902e;outline-offset:1px}
+@container (max-width:1150px){#backupContainers.mapping-list{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container (max-width:850px){#backupContainers.mapping-list{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:460px){#backupContainers.mapping-list{grid-template-columns:minmax(0,1fr)}}
