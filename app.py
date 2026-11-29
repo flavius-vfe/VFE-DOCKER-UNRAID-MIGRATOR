@@ -3763,6 +3763,106 @@ def backup_catalog(path):
     return sorted(result,key=lambda x:x["created_at"],reverse=True)
 
 
+def failed_backup_catalog(path):
+    root=host_to_local(path)
+    if not path.startswith("/mnt/") or not root.is_dir():
+        return []
+    results=[]
+    for server in root.iterdir():
+        if server.is_symlink() or not server.is_dir() or server.name.startswith("."):
+            continue
+        marker=server/".vfe-server.json"
+        failed=server/"_failed_backups"
+        if marker.is_symlink() or not marker.is_file() or failed.is_symlink() or not failed.is_dir():
+            continue
+        try:
+            identity=json.loads(marker.read_text())
+        except (OSError,ValueError):
+            continue
+        for folder in failed.iterdir():
+            if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(r"[0-9a-f-]{36}",folder.name):
+                continue
+            try:
+                if str(uuid.UUID(folder.name))!=folder.name:
+                    continue
+                meta=safe_backup_child(folder,"FAILED.json")
+                record=json.loads(meta.read_text())
+                if record.get("format")!="vfe-failed-backup" or record.get("schema")!=1 or record.get("id")!=folder.name or record.get("server_id")!=identity.get("server_id"):
+                    continue
+                results.append({k:record.get(k) for k in ("id","job_id","server_id","server_name","container_name","created_at","phase","error","has_partial_data","protected_verified_data")} | {"path":destination_host_path(folder)})
+            except (OSError,ValueError,TypeError,AppError):
+                continue
+    return sorted(results,key=lambda x:str(x.get("created_at") or ""),reverse=True)
+
+
+def retain_failed_backup_members(job,server,server_dir,stage):
+    # Only move known unpublished members from this job's private staging area.
+    # A complete archive which failed publication is preserved, not deletable.
+    published={v["container_name"] for v in job.get("versions",[])}
+    for failure in job.get("member_failures",[]):
+        name=failure["container_name"]
+        if name in published or failure.get("failed_archive_id"):
+            continue
+        try:
+            parent=safe_backup_child(server_dir,"_failed_backups")
+            parent.mkdir(mode=0o700,exist_ok=True)
+            fid=str(uuid.uuid4())
+            folder=safe_backup_child(parent,fid)
+            folder.mkdir(mode=0o700)
+            source=safe_backup_child(stage,backup_component(name))
+            partial=source.is_dir()
+            protected=False
+            if partial:
+                try:
+                    verify_backup_folder(source)
+                    protected=True
+                except Exception:
+                    pass
+                assert_no_nested_mounts(source)
+            record={"format":"vfe-failed-backup","schema":1,"id":fid,"job_id":job["id"],"server_id":server["server_id"],"server_name":server["server_name"],"container_name":name,"created_at":utc_now(),"phase":failure["phase"],"error":failure["error"],"has_partial_data":partial,"protected_verified_data":protected}
+            atomic_write_json(folder/"FAILED.json",record)
+            if partial:
+                source.rename(safe_backup_child(folder,"incomplete"))
+            failure["failed_archive_id"]=fid
+            backup_save(job)
+        except Exception as exc:
+            job.setdefault("failed_storage_warnings",[]).append(name+": "+str(exc))
+            backup_save(job)
+
+
+def delete_failed_backup(payload):
+    # Separate namespace, separate endpoint, no successful backup IDs accepted.
+    with MIGRATION_START_LOCK:
+        if active_source_job() or active_destination_transaction() or backup_active() or remote_backup_active():
+            raise AppError("Wait for active operations or resolve recovery before deleting failed backups",409)
+        if payload.get("confirmed") is not True:
+            raise AppError("Failed backup deletion requires confirmation",400)
+        root=str(payload.get("root") or "")
+        matches=[v for v in failed_backup_catalog(root) if v["id"]==payload.get("id") and v["path"]==payload.get("path")]
+        if len(matches)!=1:
+            raise AppError("Failed backup not found",404)
+        record=matches[0]
+        folder=host_to_local(record["path"])
+        if folder.parent.name!="_failed_backups" or record.get("protected_verified_data"):
+            raise AppError("Verified unpublished data is protected; review manually",409)
+        if not any(j.get("id")==record["job_id"] and j.get("status") in {"failed","completed_with_errors","completed"} and any(f.get("failed_archive_id")==record["id"] for f in j.get("member_failures",[])) for j in backup_records()):
+            raise AppError("Failed archive ownership or terminal operation not confirmed",409)
+        assert_no_nested_mounts(folder)
+        if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in folder.rglob("*")):
+            raise AppError("Unexpected link or special file in failed backup",409)
+        # Never delete a complete verified archive, even if a marker is wrong.
+        for manifest in folder.rglob("manifest.json"):
+            try:
+                verify_backup_folder(manifest.parent)
+            except Exception:
+                continue
+            raise AppError("Verified archive found in failed directory; refusing deletion",409)
+        tombstone=safe_backup_child(folder.parent,".deleting-"+str(uuid.uuid4()))
+        folder.rename(tombstone)
+        shutil.rmtree(tombstone)
+        return {"ok":True,"status":"deleted"}
+
+
 def remote_restore_discovery(payload):
     # Read-only. Never return archived environment values or peer credentials.
     root=payload.get("root")
@@ -4679,6 +4779,7 @@ def backup_worker(job, payload):
                 backup_save(job)
             atomic_write_json(group_file,{"format":"vfe-backup-group","schema":1,"group_id":job["id"],"created_at":job["created_at"],"versions":job["versions"],"partial":bool(job["member_failures"]),"network_dependencies":[{"container_id":p["id"],"provider_id":p["network_provider"]} for p in plans if p["network_provider"]]})
             job.update(archive_path=destination_host_path(group_file),bytes=sum(x["bytes"] for x in job["versions"]))
+        retain_failed_backup_members(job,server,server_dir,stage)
         if not any(stage.iterdir()):
             stage.rmdir()
         else:
@@ -4713,6 +4814,9 @@ def backup_worker(job, payload):
         if not errors:
             job["runtime"] = []
         if stage is not None and stage.is_dir() and not stage.is_symlink():
+            # Global failure: preserve unknown staging contents, never guess they are invalid.
+            if job.get("member_failures"):
+                retain_failed_backup_members(job,server,server_dir,stage)
             job["partial_path"] = destination_host_path(stage)
     finally:
         backup_save(job)
@@ -6433,7 +6537,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,{"schedules":load_schedules()})
             elif path == "/api/backups/catalog":
                 query=urllib.parse.parse_qs(parsed.query)
-                self._json(200,{"storage_server":public_server_info(),"versions":backup_catalog((query.get("root") or ["/mnt/user/backups/docker"])[0])})
+                root=(query.get("root") or ["/mnt/user/backups/docker"])[0]
+                self._json(200,{"storage_server":public_server_info(),"versions":backup_catalog(root),"failed_versions":failed_backup_catalog(root)})
             elif path == "/api/backups":
                 self._json(200, {"jobs": [j for j in backup_records() if not j.get("history_hidden")]})
             elif path == "/api/jobs":
@@ -6554,6 +6659,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError("Use the new status-specific history deletion controls", 409)
             elif path == "/api/backups/schedules":
                 self._json(200,{"schedules":schedule_action(payload)})
+            elif path == "/api/backups/failed/delete":
+                self._json(200,delete_failed_backup(payload))
             elif path == "/api/backups/catalog/action":
                 self._json(200,backup_catalog_action(payload))
             elif path == "/api/restores/remote-start":

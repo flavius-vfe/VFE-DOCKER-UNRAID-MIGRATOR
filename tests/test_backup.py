@@ -654,3 +654,27 @@ class PartialBackupTests(unittest.TestCase):
             self.assertEqual({f["container_name"] for f in job["member_failures"]},{"consumer","provider"})
             self.assertFalse(m.backup_active())
             self.assertNotIn("provider",[call.args[0] for call in client.stop_container.call_args_list])
+
+
+class FailedBackupStorageTests(unittest.TestCase):
+    def test_failed_catalog_and_delete_do_not_touch_verified_sibling(self):
+        import uuid
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m,"HOST_PREFIX",Path(tmp)), patch.object(m,"DATA_DIR",Path(tmp)/"state"):
+            root=Path(tmp)/"mnt/user/backups"
+            root.mkdir(parents=True)
+            server={"server_id":"origin","server_name":"Tower"}
+            sd=m.backup_server_dir(root,server)
+            job={"id":str(uuid.uuid4()),"created_at":"now","status":"failed","member_failures":[{"container_name":"bad","container_id":"b","phase":"archive","error":"tar failed"}],"versions":[]}
+            stage=sd/(".partial-"+job["id"]);stage.mkdir()
+            (stage/"bad").mkdir();(stage/"bad"/"broken.tar.gz").write_bytes(b"partial")
+            good=sd/"good";good.mkdir();(good/"keep").write_bytes(b"correct")
+            m.retain_failed_backup_members(job,server,sd,stage)
+            failed=m.failed_backup_catalog("/mnt/user/backups")
+            self.assertEqual(len(failed),1)
+            self.assertTrue(failed[0]["has_partial_data"])
+            self.assertEqual(m.backup_catalog("/mnt/user/backups"),[])
+            with patch.object(m,"active_source_job",return_value=False),patch.object(m,"active_destination_transaction",return_value=False):
+                m.delete_failed_backup({"root":"/mnt/user/backups","id":failed[0]["id"],"path":failed[0]["path"],"confirmed":True})
+            self.assertEqual((good/"keep").read_bytes(),b"correct")
+            self.assertEqual(m.failed_backup_catalog("/mnt/user/backups"),[])

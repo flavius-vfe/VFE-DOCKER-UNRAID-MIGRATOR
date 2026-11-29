@@ -1002,8 +1002,16 @@ function backupResultSummary(job){
   }
   return {success:[...success.values()],failed:[...failed].map(([name,errors])=>({name,errors}))};
 }
+function renderRestoreOutcome(job){
+  if(!backupTerminal(job))return "";
+  const names=job.container_names||[job.container_name].filter(Boolean);
+  const ok=job.status==="completed";
+  const rows=names.map(name=>'<li><strong>'+escapeHtml(name)+'</strong><small>'+escapeHtml(ok?"Restore operation completed":job.status==="rolled_back"?"Group rolled back; not restored":job.status==="recovery_required"?"Recovery required; outcome not confirmed":job.error||"Restore not completed")+'</small></li>').join("");
+  return '<section class="backup-result-summary"><h3>Restore results</h3><div class="backup-result-grid"><section class="backup-result-success"><h4>✓ Successful restores ('+(ok?names.length:0)+')</h4>'+(ok?'<ul>'+rows+'</ul>':'<p>No committed restores.</p>')+'</section><section class="backup-result-failed"><h4>✕ Failed / not completed ('+(ok?0:names.length)+')</h4>'+(!ok?'<ul>'+rows+'</ul>':'<p>No failed restores.</p>')+'</section></div><p class="muted">Restore failure does not invalidate or delete the source backup. Rollback and recovery files are retained as required.</p></section>';
+}
 function renderBackupResultSummary(job){
-  if(job.type==="restore"||(!job.container_names?.length&&!job.member_failures?.length&&!job.versions?.length))return "";
+  if(job.type==="restore")return renderRestoreOutcome(job);
+  if(!job.container_names?.length&&!job.member_failures?.length&&!job.versions?.length)return "";
   const {success,failed}=backupResultSummary(job);
   const active=!backupTerminal(job);
   const size=bytes=>Number.isFinite(bytes)&&bytes>=0?formatBytes(bytes):"";
@@ -1127,7 +1135,7 @@ $("backupStart").onclick=async()=>{
   }catch(e){flash(e.message,"bad");}
 };
 
-let catalogVersions=[];
+let catalogVersions=[], catalogFailedVersions=[];
 let catalogStorageServer=null;
 let catalogVerified=new Map();
 async function loadBackupCatalog(){
@@ -1135,9 +1143,10 @@ async function loadBackupCatalog(){
     const result=await api("/api/backups/catalog?root="+encodeURIComponent($("backupCatalogRoot").value.trim()));
     catalogStorageServer=result.storage_server||null;
     catalogVersions=result.versions||[];
+    catalogFailedVersions=result.failed_versions||[];
     renderBackupDestination();
     renderBackupCatalog();
-  }catch(e){catalogStorageServer=null;catalogVersions=[];renderBackupDestination();$("backupCatalog").textContent=e.message;}
+  }catch(e){catalogStorageServer=null;catalogVersions=[];catalogFailedVersions=[];renderBackupDestination();$("backupCatalog").textContent=e.message;}
 }
 function renderBackupDestination(){
   const server=catalogStorageServer;
@@ -1166,6 +1175,19 @@ function renderBackupCatalog(){
     groups.get(key).push(v);
   }
   $("backupCatalog").innerHTML=[...groups.values()].map(items=>'<details class="panel backup-group"><summary><strong>'+escapeHtml(items[0].container_name)+'</strong> · '+'Origin: '+escapeHtml(items[0].server_name)+' · '+items.length+' version'+(items.length===1?'':'s')+'</summary>'+items.map((v,i)=>'<div class="backup-version"><div><strong>'+escapeHtml(new Date(v.created_at).toLocaleString())+'</strong><small>'+escapeHtml(v.image||"")+' · '+formatBytes(v.bytes)+' · '+escapeHtml((catalogVerified.get(v.id)||"Not reverified")+(v.pinned?" · Protected":""))+'</small><small>'+escapeHtml(v.path)+'</small><small class="restore-route">Origin: '+escapeHtml(v.server_name)+' → Restore to: '+escapeHtml(catalogStorageServer?.server_name||'Unknown')+' (current)</small></div><div class="history-actions"><button class="primary backup-restore" data-id="'+escapeHtml(v.id)+'">Restore</button><button class="secondary backup-verify" data-id="'+escapeHtml(v.id)+'">Verify</button><button class="secondary backup-pin" data-id="' + escapeHtml(v.id) + '">'+(v.pinned?'Unpin':'Keep permanently')+'</button><button class="danger backup-delete" data-id="'+escapeHtml(v.id)+'">Delete</button></div></div>').join("")+'</details>').join("")||'<p class="muted">No matching backup versions found.</p>';
+  const failed=catalogFailedVersions.filter(v=>[v.container_name,v.server_name,v.error].join(" ").toLowerCase().includes(q));
+  const section=document.createElement("section");
+  section.className="failed-backup-catalog";
+  section.innerHTML='<h3>Failed backups ('+failed.length+')</h3><p class="muted">Incomplete or unpublished captures. Not eligible for restoration. Verified unpublished data and active recovery records are protected.</p>'+ (failed.length?failed.map(v=>'<div class="backup-version"><div><strong>✕ '+escapeHtml(v.container_name)+'</strong><small>'+escapeHtml(v.server_name)+' · '+escapeHtml(new Date(v.created_at).toLocaleString())+' · '+escapeHtml(v.phase||"failed")+'</small><small>'+escapeHtml(v.error||"")+'</small><small>'+escapeHtml(v.path)+'</small><small>'+escapeHtml(v.protected_verified_data?"Verified unpublished data — protected":v.has_partial_data?"Incomplete files retained":"Failure record only")+'</small></div><button class="danger failed-backup-delete" data-id="'+escapeHtml(v.id)+'" '+(v.protected_verified_data?"disabled":"")+'>Delete failed backup</button></div>').join(""):'<p class="muted">No matching failed backups.</p>');
+  $("backupCatalog").append(section);
+  section.querySelectorAll(".failed-backup-delete").forEach(b=>b.onclick=async()=>{
+    const v=catalogFailedVersions.find(x=>x.id===b.dataset.id);
+    if(!v||!confirm("Delete only this failed backup and its incomplete files? Successful backups and recovery records are not deleted."))return;
+    try{
+      await api("/api/backups/failed/delete",{method:"POST",body:JSON.stringify({root:$("backupCatalogRoot").value.trim(),id:v.id,path:v.path,confirmed:true})});
+      flash("Failed backup deleted.");await loadBackupCatalog();
+    }catch(e){flash(e.message,"bad");}
+  });
   qsa(".backup-group-restore").forEach(b=>b.onclick=()=>restoreBackupGroup(b.dataset.id));
   qsa(".backup-alternate").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,true));
   qsa(".backup-permanent-replace").forEach(b=>b.onclick=()=>restoreBackupVersion(b.dataset.id,false,true,true));
