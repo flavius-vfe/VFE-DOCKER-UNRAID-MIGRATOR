@@ -3177,8 +3177,8 @@ def active_destination_transaction() -> bool:
     return False
 
 
-def active_source_job() -> bool:
-    if backup_active():
+def active_source_job(include_backup_recovery=True) -> bool:
+    if backup_active(include_recovery=include_backup_recovery):
         return True
     if any(job.get("status") in {"queued", "running", "recovery_required"} for job in list_jobs()):
         return True
@@ -3406,9 +3406,10 @@ def backup_root():
     return DATA_DIR / "backup-jobs"
 
 
-def backup_active():
+def backup_active(include_recovery=True):
     for p in backup_root().glob("*.json"):
-        if json.loads(p.read_text()).get("status") in {"queued", "running", "recovery_required"}:
+        job=json.loads(p.read_text())
+        if job.get("status") in {"queued", "running"} or (job.get("status")=="recovery_required" and (include_recovery or job.get("type")=="restore")):
             return True
     return False
 
@@ -3645,15 +3646,23 @@ def backup_digest(path):
 def backup_recover_runtime(job):
     client = DockerClient()
     errors = []
+    warnings = []
     failed=set()
+    unhealthy=set()
     for entry in job.get("runtime", []):
+        cid = entry["id"]
+        label = f"{entry.get('name',cid)} ({cid})"
         try:
-            cid = entry["id"]
             provider=entry.get("network_provider")
-            if provider and (provider in failed or (entry["running"] and not (client.inspect_container(provider).get("State") or {}).get("Running"))):
-                raise AppError("Network provider did not recover; dependent remains fenced",409)
+            state=client.inspect_container(cid).get("State") or {}
             if entry["running"]:
-                if not (client.inspect_container(cid).get("State") or {}).get("Running"):
+                if provider:
+                    provider_state=client.inspect_container(provider).get("State") or {}
+                    if provider in failed or not provider_state.get("Running"):
+                        raise AppError("Network provider did not recover; dependent remains fenced",409)
+                    if not state.get("Running") and (provider in unhealthy or (provider_state.get("Health") or {}).get("Status") not in {None,"healthy"}):
+                        raise AppError("Network provider is unhealthy; stopped dependent remains fenced",409)
+                if not state.get("Running"):
                     client.start_container(cid)
                 deadline=time.monotonic()+HEALTH_TIMEOUT
                 while time.monotonic()<deadline:
@@ -3662,11 +3671,25 @@ def backup_recover_runtime(job):
                         break
                     time.sleep(2)
                 else:
-                    raise AppError("Container did not recover healthy",500)
+                    state=client.inspect_container(cid).get("State") or {}
+                    if not state.get("Running"):
+                        raise AppError("Container did not recover running state",500)
+                    unhealthy.add(cid)
+                    warnings.append(label+": running but health check did not recover before timeout")
+            elif state.get("Running"):
+                # Restore the original stopped state, including unexpected external starts.
+                client.stop_container(cid)
+                if (client.inspect_container(cid).get("State") or {}).get("Running"):
+                    raise AppError("Originally stopped container is still running",409)
             client.set_restart_policy(cid, entry["restart"])
+            if bool((client.inspect_container(cid).get("State") or {}).get("Running")) != bool(entry["running"]):
+                raise AppError("Original running state changed during recovery",409)
         except Exception as exc:
-            failed.add(entry["id"])
-            errors.append(f"{entry.get('name',entry['id'])} ({entry['id']}): {exc}")
+            failed.add(cid)
+            errors.append(label+": "+str(exc))
+    # Health warnings alone do not mean a backup worker is still active.
+    # Actual runtime/policy failures retain their recovery journal and safety lock.
+    job["recovery_warnings"] = warnings
     return errors
 
 
@@ -3849,8 +3872,8 @@ def retain_failed_backup_members(job,server,server_dir,stage):
 def delete_failed_backup(payload):
     # Separate namespace, separate endpoint, no successful backup IDs accepted.
     with MIGRATION_START_LOCK:
-        if active_source_job() or active_destination_transaction() or backup_active() or remote_backup_active():
-            raise AppError("Wait for active operations or resolve recovery before deleting failed backups",409)
+        if active_source_job(include_backup_recovery=False) or active_destination_transaction() or remote_backup_active():
+            raise AppError("Wait for active operations or resolve restore recovery before deleting failed backups",409)
         if payload.get("confirmed") is not True:
             raise AppError("Failed backup deletion requires confirmation",400)
         root=str(payload.get("root") or "")
@@ -3861,7 +3884,7 @@ def delete_failed_backup(payload):
         folder=host_to_local(record["path"])
         if folder.parent.name!="_failed_backups" or record.get("protected_verified_data"):
             raise AppError("Verified unpublished data is protected; review manually",409)
-        if not any(j.get("id")==record["job_id"] and j.get("status") in {"failed","completed_with_errors","completed"} and any(f.get("failed_archive_id")==record["id"] for f in j.get("member_failures",[])) for j in backup_records()):
+        if not any(j.get("id")==record["job_id"] and (j.get("status") in {"failed","completed_with_errors","completed"} or (j.get("status")=="recovery_required" and j.get("type")!="restore" and not record.get("has_partial_data") and {p.name for p in folder.iterdir()}=={"FAILED.json"})) and any(f.get("failed_archive_id")==record["id"] for f in j.get("member_failures",[])) for j in backup_records()):
             raise AppError("Failed archive ownership or terminal operation not confirmed",409)
         assert_no_nested_mounts(folder)
         if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in folder.rglob("*")):
@@ -4922,7 +4945,7 @@ def backup_worker(job, payload):
                 job.update(phase="remote_transfer",remote_status="transferring",remote_destination=payload["destination_server_id"],remote_path=payload["remote_path"],remote_stamp=stamp,remote_retry=bool(payload.get("schedule_id")),remote_retry_count=0,remote_next_attempt=time.time()+REMOTE_RETRY_INTERVAL)
                 backup_save(job)
                 replicate_backup(job,payload,server_dir,stamp)
-        if job["versions"] and not errors and not job["member_failures"] and (not job.get("remote_retry") or job.get("remote_status")=="completed"):
+        if job["versions"] and not errors and not job.get("recovery_warnings") and not job["member_failures"] and (not job.get("remote_retry") or job.get("remote_status")=="completed"):
             backup_progress(job,"retention","Checking retention policy")
             try:
                 backup_retention(job,payload)
@@ -4930,10 +4953,12 @@ def backup_worker(job, payload):
                 job["retention_result"]="Retention skipped: "+str(exc)
         else:
             job["retention_result"]="Skipped: incomplete backup, runtime recovery or remote copy pending"
-        status = "recovery_required" if errors else "completed_with_errors" if job["versions"] and job["member_failures"] else "completed" if job["versions"] else "failed"
+        status = "recovery_required" if errors else "completed_with_errors" if job["versions"] and (job["member_failures"] or job.get("recovery_warnings")) else "completed" if job["versions"] else "failed"
         job.update(status=status,phase=status,detail=f"{len(job['versions'])} verified backup(s) published; {len(job['member_failures'])} member failure(s); {len(errors)} runtime recovery failure(s)",units_done=None,units_total=None)
         if errors:
             job["error"]="Source runtime recovery failed: "+"; ".join(errors)
+        elif job.get("recovery_warnings"):
+            job["detail"] += "; runtime health warnings: "+"; ".join(job["recovery_warnings"])
     except Exception as exc:
         if not recovery_attempted:
             backup_progress(job,"recovering","Recovering original runtime after backup failure")
@@ -6541,6 +6566,10 @@ def recover_backups():
             job.update(status="recovery_required" if errors else "completed_with_errors" if job.get("versions") else "failed",phase="interrupted",recovery_errors=errors)
             if not errors:
                 job["runtime"] = []
+                job.pop("error",None)
+                job["detail"]="Runtime recovered; previous backup records preserved"
+                if job.get("recovery_warnings"):
+                    job["detail"] += "; runtime health warnings: "+"; ".join(job["recovery_warnings"])
             backup_save(job)
 
 
