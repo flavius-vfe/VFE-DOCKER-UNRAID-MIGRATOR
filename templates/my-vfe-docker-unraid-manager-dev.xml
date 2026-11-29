@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>vfe-docker-unraid-manager-dev</Name>
-  <Repository>ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1</Repository>
+  <Repository>ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.6-beta.1</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>host</Network>
   <MyIP/>
@@ -9,10 +9,10 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/issues</Support>
   <Project>https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR</Project>
-  <Overview>DEVELOPMENT ONLY — VFE Docker Backup &amp; Migration Manager 0.0.5-beta.1. Use disposable workloads and isolated appdata. Stop stable agents before testing. Install matching development builds on paired hosts.</Overview>
+  <Overview>DEVELOPMENT ONLY — VFE Docker Backup &amp; Migration Manager 0.0.6-beta.1. Use disposable workloads and isolated appdata. Stop stable agents before testing. Install matching development builds on paired hosts.</Overview>
   <Category>Tools:Backup:</Category>
   <WebUI>http://[IP]:[PORT:8240]</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.5/templates/my-vfe-docker-unraid-manager-dev.xml</TemplateURL>
+  <TemplateURL>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.6/templates/my-vfe-docker-unraid-manager-dev.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/dba15b67094be42c1ab84a45a85652e59c196474/web/icons/icon-64.png</Icon>
   <ExtraParams>--restart=unless-stopped</ExtraParams>
   <PostArgs/>

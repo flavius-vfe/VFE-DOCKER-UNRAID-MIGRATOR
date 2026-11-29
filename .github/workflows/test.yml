@@ -5,7 +5,7 @@ concurrency:
 on:
   pull_request:
   push:
-    branches: ['development/v0.0.5']
+    branches: ['development/v0.0.6']
 permissions:
   contents: read
 jobs:
@@ -31,14 +31,14 @@ jobs:
           root = ET.parse(p).getroot()
           cfg = {x.get('Target'): x for x in root.findall('Config')}
           assert p.name == 'my-' + root.findtext('Name') + '.xml'
-          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1'
+          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.6-beta.1'
           assert cfg['WEB_PORT'].text == '8240'
           assert cfg['RSYNC_PORT'].text == '8241'
           assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-manager-dev'
-          assert root.findtext('TemplateURL').endswith('/refs/heads/development/v0.0.5/'+str(p))
+          assert root.findtext('TemplateURL').endswith('/refs/heads/development/v0.0.6/'+str(p))
           assert not cfg['APP_PASSWORD'].text
-          assert 'APP_VERSION = "0.0.5-beta.1"' in Path('app.py').read_text()
-          assert 'ARG APP_VERSION=0.0.5-beta.1' in Path('Dockerfile').read_text()
+          assert 'APP_VERSION = "0.0.6-beta.1"' in Path('app.py').read_text()
+          assert 'ARG APP_VERSION=0.0.6-beta.1' in Path('Dockerfile').read_text()
           PY
       - name: Build test image
         run: |
@@ -66,25 +66,25 @@ jobs:
           exit-code: '1'
 
       - name: Log in to GHCR for development only
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.5'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.6'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish tested development image only
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.5'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.6'
         shell: bash
         run: |
           set -euo pipefail
           repo=ghcr.io/flavius-vfe/vfe-docker-unraid-migrator
-          for version in 0.0.2 0.0.4; do
+          for version in 0.0.2 0.0.4 0.0.5; do
             docker manifest inspect "$repo:$version" > "/tmp/stable-$version-before.json"
           done
-          docker tag vfe-migrator:ci "$repo:0.0.5-beta.1"
-          docker push "$repo:0.0.5-beta.1"
-          docker manifest inspect "$repo:0.0.5-beta.1" >/dev/null
-          for version in 0.0.2 0.0.4; do
+          docker tag vfe-migrator:ci "$repo:0.0.6-beta.1"
+          docker push "$repo:0.0.6-beta.1"
+          docker manifest inspect "$repo:0.0.6-beta.1" >/dev/null
+          for version in 0.0.2 0.0.4 0.0.5; do
             docker manifest inspect "$repo:$version" > "/tmp/stable-$version-after.json"
             cmp "/tmp/stable-$version-before.json" "/tmp/stable-$version-after.json"
           done

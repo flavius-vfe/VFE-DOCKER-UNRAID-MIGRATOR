@@ -1,8 +1,17 @@
 # Changelog
 
-## 0.0.5-beta.1 — development baseline
+## 0.0.6-beta.1 — development baseline
 
-Based on stable 0.0.4. Separate development identity, ports, template, appdata protection and CI-only beta publication. No new functional changes yet.
+Based on stable Manager 0.0.5. No new functional changes in this initial build.
+
+## 0.0.5 — Backup & Migration Manager
+
+- Scheduled remote backups retain verified local copies when the destination is unavailable. Retry existing archives every 15 minutes while idle, up to 24 automatic retries, with receiver-journal reconciliation.
+- Independent backup failure reporting, protected incomplete groups, server-name-only folders, and separate verified/published counters.
+- Parallel independent runtime recovery (up to four groups), health countdown, and completed-with-warnings reporting.
+- Individual failed-record deletion and explicitly confirmed destructive local purge at /mnt/user/backups/docker.
+- Compact responsive four-column discovery, manual backup and schedules interfaces; operations remain at the top of history.
+
 
 ## 0.0.4 — Manager naming maintenance
 

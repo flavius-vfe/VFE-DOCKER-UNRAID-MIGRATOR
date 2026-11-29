@@ -41,7 +41,7 @@ from typing import Any
 from xml.dom import minidom
 
 APP_NAME = "VFE Docker Backup & Migration Manager"
-APP_VERSION = "0.0.5-beta.1"
+APP_VERSION = "0.0.6-beta.1"
 # The CI-built beta image sets this environment variable; stable defaults are unchanged.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 8
@@ -1328,7 +1328,7 @@ def check_images_on_servers(payload):
         source = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
     except (AppError, OSError) as exc:
         name = get_peer(source_id).get("server_name", source_id) if source_id != local_id else "local server"
-        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the latest 0.0.6-beta.1 build" if getattr(exc, "status", None) == 404 else ""))
         # Existing signed analysis and image inventory endpoints can verify older peers.
         try:
             analysis = get_server_analysis(source_id, str(payload["container_id"]))
@@ -1345,7 +1345,7 @@ def check_images_on_servers(payload):
         result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
     except (AppError, OSError) as exc:
         name = get_peer(destination_id).get("server_name", destination_id) if destination_id != local_id else "local server"
-        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the latest 0.0.6-beta.1 build" if getattr(exc, "status", None) == 404 else ""))
         result = {mode: {"status": "unreachable"} for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing")}
         try:
             inventory = get_server_images(destination_id)["images"]

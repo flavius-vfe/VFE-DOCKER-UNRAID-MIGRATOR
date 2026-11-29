@@ -2,7 +2,7 @@
 
 ## Before starting
 
-Both agents must use protocol 7. Make an independent backup of critical data. Disable Unraid Docker autostart for the source and any destination container being replaced; the agent manages Docker restart policy but cannot control Unraid's separate autostart configuration. Stop unrelated writers and do not change Docker containers, storage mounts or paths during a job. Keep sufficient free space on the destination agent's /data filesystem for a full copy of every existing destination bind path or named volume being modified, plus temporary archives.
+Both agents must use matching builds and protocol 8. Make an independent backup of critical data. Disable Unraid Docker autostart for the source and any destination container being replaced; the agent manages Docker restart policy but cannot control Unraid's separate autostart configuration. Stop unrelated writers and do not change Docker containers, storage mounts or paths during a job. Keep sufficient free space on the destination agent's /data filesystem for a full copy of every existing destination bind path or named volume being modified, plus temporary archives.
 
 ## Transaction lifecycle
 

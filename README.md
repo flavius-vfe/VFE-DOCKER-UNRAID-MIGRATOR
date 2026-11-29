@@ -1,8 +1,8 @@
-# VFE Docker Backup & Migration Manager — development 0.0.5-beta.1
+# VFE Docker Backup & Migration Manager — development 0.0.6-beta.1
 
-Development and debugging branch based on the released Manager v0.0.4. Not a stable release. Public stable editions remain Migration 0.0.2 and Manager 0.0.4: [official homepage](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR).
+Development and debugging branch based on the released Manager v0.0.5. Not a stable release. Public stable editions remain Migration 0.0.2 and Manager 0.0.5: [official homepage](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR).
 
-Development image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1` (available after successful CI publication). [Unraid development XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.5/templates/my-vfe-docker-unraid-manager-dev.xml) · [Install and testing guide](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md).
+Development image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.6-beta.1` (available after successful CI publication). [Unraid development XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.6/templates/my-vfe-docker-unraid-manager-dev.xml) · [Install and testing guide](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md).
 
 | Setting | Development |
 |---|---|
@@ -15,7 +15,7 @@ The development tag is intentionally movable during testing. Every push runs reg
 
 Use disposable workloads, fresh agent identity and separate test backup roots. Never mount production agent appdata into the development instance. Stop other editions on participating hosts before operations; separate ports and appdata do not isolate Docker or host storage. Keep HTTP/rsync on trusted LAN only. Install matching development builds on peers. Existing recovery limitations remain unchanged.
 
-Initial development baseline: no new migration/backup/restore functionality yet.
+New development baseline: stable Manager 0.0.5 functionality retained. Selective storage mappings and monitor coordination are future work.
 
 ### Backup failure isolation and history logs
 

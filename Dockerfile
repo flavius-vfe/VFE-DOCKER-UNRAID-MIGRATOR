@@ -1,6 +1,6 @@
 FROM python:3.12-alpine
 
-ARG APP_VERSION=0.0.5-beta.1
+ARG APP_VERSION=0.0.6-beta.1
 LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.title="VFE Docker Backup & Migration Manager" \
