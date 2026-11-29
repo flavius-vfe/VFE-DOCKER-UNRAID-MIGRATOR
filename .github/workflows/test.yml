@@ -1,90 +1,14 @@
-name: Test and security scan
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+name: Stable source checks
 on:
   pull_request:
-  push:
-    branches: ['development/v0.0.5']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Syntax checks
-        run: |
-          python3 -m py_compile app.py
-          node --check web/app.js
-          python3 -c "from pathlib import Path; import xml.etree.ElementTree as ET; p=Path('templates/my-vfe-docker-unraid-migrator.xml'); root=ET.parse(p).getroot(); assert p.name == 'my-'+root.findtext('Name')+'.xml'; assert root.findtext('Repository').endswith(':0.0.2'); assert root.findtext('TemplateURL').endswith('/refs/tags/v0.0.2/'+str(p)); assert not next(x for x in root.findall('Config') if x.get('Target')=='APP_PASSWORD').text"
-      - name: Validate development template and version
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-          p = Path('templates/my-vfe-docker-unraid-manager-dev.xml')
-          root = ET.parse(p).getroot()
-          cfg = {x.get('Target'): x for x in root.findall('Config')}
-          assert p.name == 'my-' + root.findtext('Name') + '.xml'
-          assert root.findtext('Repository') == 'ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1'
-          assert cfg['WEB_PORT'].text == '8240'
-          assert cfg['RSYNC_PORT'].text == '8241'
-          assert cfg['/data'].text == '/mnt/user/appdata/vfe-docker-unraid-manager-dev'
-          assert root.findtext('TemplateURL').endswith('/refs/heads/development/v0.0.5/'+str(p))
-          assert not cfg['APP_PASSWORD'].text
-          assert 'APP_VERSION = "0.0.5-beta.1"' in Path('app.py').read_text()
-          assert 'ARG APP_VERSION=0.0.5-beta.1' in Path('Dockerfile').read_text()
-          PY
-      - name: Build test image
-        run: |
-          docker build -t vfe-migrator:ci .
-      - name: Unit and local rsync integration tests
-        run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v
-      - name: Scan image for vulnerabilities
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: image
-          image-ref: vfe-migrator:ci
-          scanners: vuln
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '1'
-      - name: Scan repository for secrets
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: secret
-          format: table
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-
-      - name: Log in to GHCR for development only
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.5'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish tested development image only
-        if: github.event_name == 'push' && github.ref == 'refs/heads/development/v0.0.5'
-        shell: bash
-        run: |
-          set -euo pipefail
-          repo=ghcr.io/flavius-vfe/vfe-docker-unraid-migrator
-          for version in 0.0.2 0.0.4; do
-            docker manifest inspect "$repo:$version" > "/tmp/stable-$version-before.json"
-          done
-          docker tag vfe-migrator:ci "$repo:0.0.5-beta.1"
-          docker push "$repo:0.0.5-beta.1"
-          docker manifest inspect "$repo:0.0.5-beta.1" >/dev/null
-          for version in 0.0.2 0.0.4; do
-            docker manifest inspect "$repo:$version" > "/tmp/stable-$version-after.json"
-            cmp "/tmp/stable-$version-before.json" "/tmp/stable-$version-after.json"
-          done
+      - run: python3 -m py_compile app.py && node --check web/app.js
+      - run: docker build -t vfe-migrator:ci .
+      - run: docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python vfe-migrator:ci -m unittest discover -s /app/tests -v

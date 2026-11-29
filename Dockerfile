@@ -1,6 +1,6 @@
 FROM python:3.12-alpine
 
-ARG APP_VERSION=0.0.5-beta.1
+ARG APP_VERSION=0.0.5
 LABEL org.opencontainers.image.source="https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.title="VFE Docker Backup & Migration Manager" \
@@ -18,8 +18,8 @@ COPY web /app/web
 RUN chmod 0755 /app/app.py && python -m compileall -q /app
 
 ENV VFE_BUILD_VERSION=${APP_VERSION} \
-    WEB_PORT=8240 \
-    RSYNC_PORT=8241 \
+    WEB_PORT=8230 \
+    RSYNC_PORT=8231 \
     BIND_ADDRESS=0.0.0.0 \
     DOCKER_HOST=unix:///var/run/docker.sock \
     DATA_DIR=/data \

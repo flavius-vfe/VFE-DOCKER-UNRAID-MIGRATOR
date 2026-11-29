@@ -2,7 +2,7 @@
 
 ## Before starting
 
-Both agents must use protocol 7. Make an independent backup of critical data. Disable Unraid Docker autostart for the source and any destination container being replaced; the agent manages Docker restart policy but cannot control Unraid's separate autostart configuration. Stop unrelated writers and do not change Docker containers, storage mounts or paths during a job. Keep sufficient free space on the destination agent's /data filesystem for a full copy of every existing destination bind path or named volume being modified, plus temporary archives.
+Both agents must use matching releases and protocol 8. Make an independent backup of critical data. Disable Unraid Docker autostart for the source and any destination container being replaced; the agent manages Docker restart policy but cannot control Unraid's separate autostart configuration. Stop unrelated writers and do not change Docker containers, storage mounts or paths during a job. Keep sufficient free space on the destination agent's /data filesystem for a full copy of every existing destination bind path or named volume being modified, plus temporary archives.
 
 ## Transaction lifecycle
 
@@ -35,4 +35,10 @@ Validate on disposable containers across two Unraid hosts. Test a failed image p
 
 For renaming or upgrading the agent itself, see [installation and naming transition](INSTALL-UNRAID.md). Do not rename agent appdata while jobs or recovery records are active.
 
-Development recovery: retain separate development state and test backups; resolve active or recovery-required jobs before switching builds. Never start stable against development appdata.
+Resolve active or recovery-required jobs before switching builds. Retain the pre-upgrade stable state and independent backups. Never start stable against development appdata.
+
+
+## Limitations
+Local retention is limited to eligible single-container backups. No automatic remote retention. Existing identity conflicts are blocked rather than automatically adopted. Nested backup restoration, full remote group restore and selective mapping backup are not introduced here. Monitoring/watchdog tools must not restart workloads during capture. Purge permanently deletes even protected local archives and cancels affected pending retries; runtime recovery records are retained. Trusted LAN only.
+
+Live local and remote capture were demonstrated during development; live restore, offline retry, purge and in-place upgrade have not all been independently verified. Validate on disposable workloads before relying on production recovery.

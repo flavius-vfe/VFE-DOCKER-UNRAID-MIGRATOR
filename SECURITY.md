@@ -4,7 +4,7 @@
 - The included Docker XML deliberately leaves `APP_PASSWORD` **blank** and marks it as masked. Set a unique secret through Unraid for each installation.
 - `/data` is generated on the Unraid host at runtime; do not commit, publish or share it.
 - The app has significant host control through `/var/run/docker.sock` and writable `/mnt` access. Only install on servers you administer.
-- Use a **trusted LAN**, restrict access to ports 8240/8241, and never port-forward them directly to the internet. The built-in UI uses HTTP by default; use a secure network or trusted TLS reverse proxy if needed.
+- Use a **trusted LAN**, restrict access to ports 8230/8231, and never port-forward them directly to the internet. The built-in UI uses HTTP by default; use a secure network or trusted TLS reverse proxy if needed.
 - Do not publish container logs, Unraid templates exported after passwords were entered, or diagnostic archives without reviewing them for secrets.
 - `.gitignore` and `.dockerignore` block common secret/state filenames, but cannot detect every custom secret. Review changes before every public push.
 - Report security problems privately to the repository owner rather than posting credentials or sensitive logs in public issues.
@@ -17,3 +17,5 @@
 - The CI workflow scans the built image for high/critical vulnerabilities and scans the source tree for secrets. Review findings and update base images and packages before release.
 
 Development agents are not isolated from production Docker or storage. Use disposable test workloads and stop other editions before operating them.
+
+Supported stable editions: Migration 0.0.2 and Manager 0.0.5 after publication. Older Manager images remain historical. The explicitly confirmed purge is irreversible; restrict access to trusted administrators and preserve independent backups.

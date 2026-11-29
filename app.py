@@ -41,15 +41,15 @@ from typing import Any
 from xml.dom import minidom
 
 APP_NAME = "VFE Docker Backup & Migration Manager"
-APP_VERSION = "0.0.5-beta.1"
-# The CI-built beta image sets this environment variable; stable defaults are unchanged.
+APP_VERSION = "0.0.5"
+# The build sets this environment variable to the release version.
 APP_VERSION = os.getenv("VFE_BUILD_VERSION", APP_VERSION)
 MIGRATION_PROTOCOL_VERSION = 8
 HEALTH_TIMEOUT = max(10, int(os.getenv("HEALTH_TIMEOUT", "120")))
 HEALTH_STABLE_SECONDS = max(3, int(os.getenv("HEALTH_STABLE_SECONDS", "15")))
 BIND_ADDRESS = os.getenv("BIND_ADDRESS", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", os.getenv("PORT", "8240")))
-RSYNC_PORT = int(os.getenv("RSYNC_PORT", "8241"))
+WEB_PORT = int(os.getenv("WEB_PORT", os.getenv("PORT", "8230")))
+RSYNC_PORT = int(os.getenv("RSYNC_PORT", "8231"))
 DOCKER_HOST = os.getenv("DOCKER_HOST", "unix:///var/run/docker.sock")
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -705,7 +705,7 @@ def normalize_peer_url(value: str) -> str:
         value = "http://" + value
     parsed = urllib.parse.urlparse(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise PeerError("Enter a valid peer URL, for example http://192.168.0.102:8240")
+        raise PeerError("Enter a valid peer URL, for example http://192.168.0.102:8230")
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))
 
 
@@ -1328,7 +1328,7 @@ def check_images_on_servers(payload):
         source = source_image_status(payload) if source_id == local_id else signed_peer_json(source_id, "/peer/image/source-check", "POST", {"container_id": payload["container_id"]}, timeout=20)
     except (AppError, OSError) as exc:
         name = get_peer(source_id).get("server_name", source_id) if source_id != local_id else "local server"
-        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        errors.append(f"Source {name}: {exc}" + ("; force-update this agent to the matching stable Manager release" if getattr(exc, "status", None) == 404 else ""))
         # Existing signed analysis and image inventory endpoints can verify older peers.
         try:
             analysis = get_server_analysis(source_id, str(payload["container_id"]))
@@ -1345,7 +1345,7 @@ def check_images_on_servers(payload):
         result = image_availability(request) if destination_id == local_id else signed_peer_json(destination_id, "/peer/image/check", "POST", request, timeout=90)
     except (AppError, OSError) as exc:
         name = get_peer(destination_id).get("server_name", destination_id) if destination_id != local_id else "local server"
-        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the latest beta.1 build" if getattr(exc, "status", None) == 404 else ""))
+        errors.append(f"Destination {name}: {exc}" + ("; force-update this agent to the matching stable Manager release" if getattr(exc, "status", None) == 404 else ""))
         result = {mode: {"status": "unreachable"} for mode in ("pull_configured", "pull_latest", "pull_stable", "pull_source", "pull_custom", "existing")}
         try:
             inventory = get_server_images(destination_id)["images"]

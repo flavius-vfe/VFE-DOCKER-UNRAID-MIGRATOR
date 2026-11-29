@@ -1,21 +1,15 @@
-# VFE Docker Backup & Migration Manager — development 0.0.5-beta.1
+# VFE Docker Backup & Migration Manager — 0.0.5
 
-Development and debugging branch based on the released Manager v0.0.4. Not a stable release. Public stable editions remain Migration 0.0.2 and Manager 0.0.4: [official homepage](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR).
+Stable release source. Independent from Migration Edition 0.0.2. [Official homepage](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR).
 
-Development image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5-beta.1` (available after successful CI publication). [Unraid development XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.5/templates/my-vfe-docker-unraid-manager-dev.xml) · [Install and testing guide](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md).
+Image: `ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5` (after release publication). [Installation and upgrade](INSTALL-UNRAID.md) · [Configuration](CONFIGURATION.md) · [Recovery](RECOVERY.md) · [Security](SECURITY.md) · [Release notes](RELEASE-MANAGER.md).
 
-| Setting | Development |
+| Setting | Stable Manager |
 |---|---|
-| Container | vfe-docker-unraid-manager-dev |
-| Appdata | /mnt/user/appdata/vfe-docker-unraid-manager-dev |
-| HTTP WebUI | 8240 |
-| rsync | 8241 |
-
-The development tag is intentionally movable during testing. Every push runs regression and local rsync tests plus vulnerability and secret scans before publishing only the development tag. Stable releases and stable tags are never published from this branch. Promotion requires explicit approval and a separately prepared release branch/version.
-
-Use disposable workloads, fresh agent identity and separate test backup roots. Never mount production agent appdata into the development instance. Stop other editions on participating hosts before operations; separate ports and appdata do not isolate Docker or host storage. Keep HTTP/rsync on trusted LAN only. Install matching development builds on peers. Existing recovery limitations remain unchanged.
-
-Initial development baseline: no new migration/backup/restore functionality yet.
+| Container | vfe-docker-unraid-manager |
+| Appdata | /mnt/user/appdata/vfe-docker-unraid-manager |
+| HTTP WebUI | 8230 |
+| rsync | 8231 |
 
 ### Backup failure isolation and history logs
 
@@ -25,14 +19,25 @@ Backup operation results appear beneath each operation log: successful verified/
 
 ### Failed backup storage and deletion
 
-Manual and scheduled captures (including local capture for remote backup) retain failed members under `<root>/<server>/_failed_backups/<uuid>/FAILED.json`, with available incomplete files in `incomplete/`. Failure before capture creates a metadata-only record. These are excluded from the normal restore catalog. Backup History has a separate failed list and a confirmed per-record deletion action. Deletion requires terminal local job ownership, no active/recovery-required operations, no links or nested mounts, and rejects verified unpublished archives. Unknown interrupted staging and remote receiver staging remain protected for manual review. Failed restore operations show a separate result summary; valid source backups and rollback data are not deleted. Group restores remain transactional. Remote transfer errors remain operation warnings rather than marking valid local archives failed.
+Manual and scheduled captures (including local capture for remote backup) retain failed members under `<root>/<server>/_failed_backups/<uuid>/FAILED.json`, with available incomplete files in `incomplete/`. Failure before capture creates a metadata-only record. These are excluded from the normal restore catalog. Backup History has a separate failed list and a confirmed per-record deletion action. Deletion requires local job ownership, no active operations or unresolved restore/migration recovery, and rejects verified unpublished archives. Failure-only records may be deleted during backup recovery. Unknown interrupted staging and remote receiver staging remain protected for manual review. Failed restore operations show a separate result summary; valid source backups and rollback data are not deleted. Group restores remain transactional. Remote transfer errors remain operation warnings rather than marking valid local archives failed.
 
 ### Server-name-only backup directories
 
-New local backups, remote backup receivers, and existing archive transfers use the exact configured filesystem-safe server name (for example `Tower3`). No automatic identity suffix is created. The hidden `.vfe-server.json` ownership marker remains necessary. If the canonical folder belongs to a different identity or contains unowned data, the operation stops before writing archives rather than mixing data. Legacy suffixed directories remain discoverable and are never renamed, merged or deleted automatically. Development agents have independent identities; use a separate test backup root from stable agents. Resolve existing ownership conflicts using verified copies and identity review before attempting consolidation.
+New local backups, remote backup receivers, and existing archive transfers use the exact configured filesystem-safe server name (for example `Tower3`). No automatic identity suffix is created. The hidden `.vfe-server.json` ownership marker remains necessary. If the canonical folder belongs to a different identity or contains unowned data, the operation stops before writing archives rather than mixing data. Legacy suffixed directories remain discoverable and are never renamed, merged or deleted automatically. Development agents have independent identities; never share their state or backup root with stable agents. Resolve existing ownership conflicts using verified copies and identity review before attempting consolidation.
 
 ### Scheduled remote backups
 
-Choose a paired destination and separate local/remote paths in New backup schedule, and confirm trusted LAN transfer. Schedules are created disabled. Local capture proceeds when the remote is offline or busy, and verified local archives are protected from deletion/retention until remote publication is confirmed. The scheduler retries pending remote copies every 15 minutes when idle, up to 24 automatic retries per backup (in addition to the initial transfer attempt), without stopping workloads again; an uncertain response is reconciled against the receiver journal before retry. Incomplete VPN dependency groups remain local-only. Previous remote partial staging remains protected; no automatic remote retention or deletion is introduced. Local retention remains the existing single-container policy, and is skipped when a remote copy is pending. Update both peers to the same development build. Deleting a schedule does not delete archives or cancel previously queued remote copies.
+Choose a paired destination and separate local/remote paths in New backup schedule, and confirm trusted LAN transfer. Schedules are created disabled. Local capture proceeds when the remote is offline or busy, and verified local archives are protected from deletion/retention until remote publication is confirmed. The scheduler retries pending remote copies every 15 minutes when idle, up to 24 automatic retries per backup (in addition to the initial transfer attempt), without stopping workloads again; an uncertain response is reconciled against the receiver journal before retry. Incomplete VPN dependency groups remain local-only. Previous remote partial staging remains protected; no automatic remote retention or deletion is introduced. Local retention remains the existing single-container policy, and is skipped when a remote copy is pending. Update both peers to the same stable version. Deleting a schedule does not delete archives or cancel previously queued remote copies.
 
 Retry counts are persisted before each attempt and survive restarts. After 24 unsuccessful automatic retries, the job stops retrying and retains the actual remote failure or unconfirmed status. Local verified archives remain protected. The six-hour nominal retry window excludes transfer duration and busy-agent delays. A subsequent scheduled backup has its own retry budget.
+
+
+### Recovery and compact interface
+
+Independent runtime groups recover concurrently, with per-container health countdowns. Running but unhealthy workloads can produce a warning rather than a recovery lock when original runtime and restart policies are restored. Genuine unresolved runtime failures remain protected. Discover Backups, Create Backup and Schedules use responsive compact grids.
+
+### Destructive purge
+
+The explicit typed confirmation `PURGE /mnt/user/backups/docker` permanently removes all contents of that local root, including pinned and protected archives, clears visible backup/restore logs and cancels affected pending local remote retries. Internal runtime journals, agent state, schedules and remote server storage are retained. Active operations and unresolved restore/migration recovery block purge. Make independent copies first.
+
+See release notes for live validation limits.

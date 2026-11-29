@@ -1,9 +1,9 @@
-# Development installation
+# Install or upgrade Manager 0.0.5
 
-Use [my-vfe-docker-unraid-manager-dev.xml](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/heads/development/v0.0.5/templates/my-vfe-docker-unraid-manager-dev.xml) only after the development publishing workflow succeeds. Upload to /boot/config/plugins/dockerMan/templates-user/ and select vfe-docker-unraid-manager-dev in Docker > Add Container. Configure a unique password. Keep the default dedicated /data mapping, HTTP 8240 and rsync 8241. Never reuse stable agent appdata or production backup roots. Stop stable and other development agents on participating servers before testing. Use matching updated development agents and disposable workloads.
+Fresh install: use [stable Unraid XML](https://raw.githubusercontent.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/refs/tags/v0.0.5/templates/my-vfe-docker-unraid-manager.xml) after publication. Save it under /boot/config/plugins/dockerMan/templates-user/ and select vfe-docker-unraid-manager in Docker > Add Container. Set a unique password. Defaults: HTTP 8230, rsync 8231, /data mapped to /mnt/user/appdata/vfe-docker-unraid-manager.
 
-For updates, finish or recover all active jobs, back up development appdata and Force Update each development container. The tag 0.0.5-beta.1 is reused for development. No stable image is changed.
+Upgrade 0.0.4: finish active operations and resolve recovery, stop other editions, save agent appdata and independent backups, then edit the Repository to ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.5 and Apply. Preserve existing container name, /data, ports, credentials and mounts. Upgrade all peers together. Do not delete existing backup directories or identity markers. Verify pairing, schedules, inventory and recovery on disposable workloads. For older naming transitions see [0.0.4 guide](https://github.com/flavius-vfe/VFE-DOCKER-UNRAID-MIGRATOR/blob/v0.0.4/INSTALL-UNRAID.md).
 
-For rollback to stable, finish or resolve development operations, stop the development container, and resume the unchanged stable installation using its original image and appdata. Do not reuse development state in stable. No automatic copying or migration of appdata occurs.
+Rollback: stop the agent after resolving jobs, restore the saved pre-upgrade agent state if necessary, and use the original image. Do not assume newer journals are compatible with older software. Keep backups independently. Never run competing agents against the same workloads.
 
-Development uses the Docker socket and host storage with write access. Separate ports and appdata are not a security sandbox. Use a dedicated test host where possible; restrict HTTP and rsync to trusted LAN. Never expose them publicly.
+Use trusted LAN only. Docker socket and writable host storage provide powerful host control. Disable conflicting watchdog restart actions during backups.

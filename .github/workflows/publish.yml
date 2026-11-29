@@ -1,0 +1,104 @@
+name: Publish Docker Image
+on:
+  push:
+    branches: ['release/manager-v0.0.5']
+  pull_request:
+    branches: ['release/manager-v0.0.5']
+  workflow_dispatch:
+permissions:
+  contents: write
+  packages: write
+concurrency:
+  group: manager-release-0.0.5
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/release/manager-v0.0.5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^APP_VERSION = "\([^"]*\)"$/\1/p' app.py)"
+          [[ "$version" == "0.0.5" ]]
+          if git ls-remote --exit-code --tags origin refs/tags/v0.0.5; then
+            echo 'Release tag already exists; refusing overwrite' >&2; exit 1
+          else
+            result=$?; test "$result" -eq 2
+          fi
+          grep -Fx "ARG APP_VERSION=$version" Dockerfile
+          grep -F ":$version</Repository>" templates/my-vfe-docker-unraid-manager.xml
+          grep -F "/refs/tags/v$version/templates/my-vfe-docker-unraid-manager.xml</TemplateURL>" templates/my-vfe-docker-unraid-manager.xml
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python3 -m py_compile app.py
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          p=ET.parse('templates/my-vfe-docker-unraid-manager.xml').getroot()
+          c={x.get('Target'):x for x in p.findall('Config')}
+          assert p.findtext('Name')=='vfe-docker-unraid-manager'
+          assert c['/data'].text=='/mnt/user/appdata/vfe-docker-unraid-manager'
+          assert c['WEB_PORT'].text=='8230' and c['RSYNC_PORT'].text=='8231'
+          assert not c['APP_PASSWORD'].text
+          assert c['/host/var/lock'].text=='/var/lock'
+          PY
+      - name: Build release image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: docker build --build-arg "APP_VERSION=$VERSION" -t "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION" .
+      - name: Test release image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node --check web/app.js
+          docker run --rm --network none -v "$PWD/tests:/app/tests:ro" --entrypoint python "ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION" -m unittest discover -s /app/tests -v
+      - name: Scan release image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:${{ steps.version.outputs.version }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: table
+          exit-code: '1'
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan repository for secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: '1'
+      - name: Publish validated version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:$VERSION"
+          if docker manifest inspect "$image" >/dev/null 2>manifest-error.txt; then
+            echo "Refusing to overwrite existing release" >&2; exit 1
+          fi
+          grep -Ei "manifest unknown|no such manifest|MANIFEST_UNKNOWN" manifest-error.txt || exit 1
+          stable="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.2"
+          docker manifest inspect "$stable" > /tmp/migration-before.json
+          previous="ghcr.io/flavius-vfe/vfe-docker-unraid-migrator:0.0.4"
+          docker manifest inspect "$previous" > /tmp/manager-before.json
+          docker push "$image"
+          docker manifest inspect "$image" >/dev/null
+          docker manifest inspect "$stable" > /tmp/migration-after.json
+          cmp /tmp/migration-before.json /tmp/migration-after.json
+          docker manifest inspect "$previous" > /tmp/manager-after.json
+          cmp /tmp/manager-before.json /tmp/manager-after.json
+      - name: Create independent stable GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v0.0.5 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "VFE Docker Backup & Migration Manager 0.0.5 — Stable" --notes-file RELEASE-MANAGER.md --latest=false
